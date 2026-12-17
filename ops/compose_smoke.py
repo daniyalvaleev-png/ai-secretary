@@ -26,9 +26,10 @@ def smoke(project_prefix, with_ollama):
             raise FileNotFoundError("Build .local/web with the management CLI")
         config.write_text(
             f"OWNER_LOGIN={LOGIN}\nAGENT_API_KEY={secrets.token_hex(32)}\n"
-            f"CALENDAR_API_KEY={secrets.token_hex(32)}\nWEB_PORT=0\n"
+            f"CALENDAR_API_KEY={secrets.token_hex(32)}\nMAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\nWEB_PORT=0\n"
             f"WEB_BUILD_DIR='{web.as_posix()}'\nSNAPSHOT_DIR='{directory.as_posix()}'\n"
-            "IMAP_ENABLED=0\nMAIL_SENDER=disabled\nNO_PROXY=localhost,127.0.0.1,host.docker.internal,core,agent,calendar\n",
+            "MAIL_SYNC_ENABLED=0\nMAIL_SEND_ENABLED=0\nIMAP_ENABLED=0\nMAIL_SENDER=disabled\n"
+            "NO_PROXY=localhost,127.0.0.1,host.docker.internal,core,agent,calendar\n",
             encoding="utf8",
         )
         cmd = ["docker", "compose", "--file", str(ROOT / "compose.yaml"), "--env-file", str(config), "-p", project]
@@ -69,6 +70,20 @@ def smoke(project_prefix, with_ollama):
             )
             run("--profile", "tools", "run", "--rm", "-T", "--entrypoint", "python", "snapshot", "-c", fixture)
             before = request(base, f"/api/emails/{UID}", token)[1]
+            code, acc = request(base, "/api/accounts", token, {
+                "provider": "imap",
+                "display_name": "Compose Secondary",
+                "sender": "compose2@example.invalid",
+                "imap_host": "imap.example.com",
+                "imap_port": 993,
+                "imap_password": "compose-secret-password",
+            })
+            assert code == 201 and acc["has_imap_password"] is True
+            code, cfg = request(base, "/api/settings", token, {
+                "timezone": "UTC",
+                "sync": {"default_interval_seconds": 240},
+            }, method="PATCH")
+            assert code == 200 and cfg["timezone"] == "UTC"
             if with_ollama:
                 assert states["ollama"] == "ok", states
                 assert request(base, f"/api/emails/{UID}/confirm", token, {})[0] == 202
@@ -84,6 +99,8 @@ def smoke(project_prefix, with_ollama):
             run("up", "-d", "--wait", "--wait-timeout", "120")
             base = core_url()
             assert request(base, f"/api/emails/{UID}", token)[1] == before
+            assert request(base, f"/api/accounts/{acc['id']}", token)[1]["has_imap_password"] is True
+            assert request(base, "/api/settings", token)[1]["timezone"] == "UTC"
             assert request(base, "/api/calendar", token)[0] == 503
             assert request(base, "/api/events", token)[0] == 503
             calendar_check = ("import sqlite3; c=sqlite3.connect('/source/calendar/calendar.db'); "

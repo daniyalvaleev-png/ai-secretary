@@ -71,6 +71,8 @@ class _EmailScreenState extends State<EmailScreen> {
     // иначе неудачная отправка выглядит как «ничего не произошло»
     final result = switch ((before, e.status)) {
       ('sending', 'sent') => 'Ответ отправлен',
+      ('sending', 'send_unknown') =>
+        'Исход отправки неизвестен — проверь почту перед повтором',
       ('sending', 'draft_ready') => 'Не удалось отправить — попробуй ещё раз',
       ('drafting', 'draft_failed') => 'Черновик не получился — можно повторить',
       _ => null,
@@ -136,20 +138,42 @@ class _EmailScreenState extends State<EmailScreen> {
 
   Future<void> _send() async {
     final e = _email!;
-    final ok = await _ask(
-      'Отправить ответ?',
-      'Кому: ${e.from}\n\n${_draft.text.trim()}',
-      'Отправить',
-    );
-    if (!ok) return;
-
-    await _run(() async {
+    setState(() => _working = true);
+    MailPreview preview;
+    try {
       if (_draftEdited) {
-        // Сначала сохраняем правки — уйдёт именно исправленный текст
-        await widget.api.editDraft(e.uid, _draft.text);
+        // Сначала сохраняем правки — сервер пересчитает ревизию и токен предпросмотра
+        final saved = await widget.api.editDraft(e.uid, _draft.text);
+        _apply(saved);
       }
-      return widget.api.action(e.uid, 'send');
-    });
+      preview = await widget.api.preview(e.uid);
+    } on ApiException catch (err) {
+      if (mounted) {
+        _toast(err.message);
+        _load();
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+    if (!mounted) return;
+    if (preview.previewToken.isEmpty) {
+      _toast('Сервер не вернул токен предпросмотра');
+      return;
+    }
+
+    final details = [
+      if (preview.from.isNotEmpty) 'От: ${preview.from}',
+      'Кому: ${preview.to}',
+      if (preview.subject.isNotEmpty) 'Тема: ${preview.subject}',
+      '',
+      preview.draft,
+    ].join('\n');
+
+    final ok = await _ask('Отправить ответ?', details, 'Отправить');
+    if (!ok || !mounted) return;
+
+    await _run(() => widget.api.send(e.uid, preview.previewToken));
   }
 
   Future<void> _redraft() async {

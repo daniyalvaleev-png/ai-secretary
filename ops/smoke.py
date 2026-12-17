@@ -19,14 +19,20 @@ LOGIN = "smoke-owner"
 UID = 8801
 
 
-def request(base, path, token=None, data=None):
+def request(base, path, token=None, data=None, method=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(base + path, headers=headers, data=None if data is None else json.dumps(data).encode())
+    req = urllib.request.Request(
+        base + path,
+        headers=headers,
+        data=None if data is None else json.dumps(data).encode(),
+        method=method,
+    )
     try:
         with urllib.request.urlopen(req, timeout=8) as response:
-            return response.status, json.load(response)
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
         return exc.code, None
 
@@ -90,7 +96,9 @@ def browser(base, password, evidence):
             with page.expect_response(lambda res: res.url.endswith(f"/api/emails/{UID}")) as detail:
                 page.mouse.click(140, 205)
             assert detail.value.status == 200
-            page.get_by_role("button", name="Отправить", exact=True).first.click()
+            with page.expect_response(lambda res: res.url.endswith(f"/api/emails/{UID}/preview")) as preview_resp:
+                page.get_by_role("button", name="Отправить", exact=True).first.click()
+            assert preview_resp.value.status == 200
             cancel = page.get_by_role("button", name="Отмена", exact=True)
             cancel.wait_for()
             if evidence:
@@ -98,7 +106,7 @@ def browser(base, password, evidence):
             cancel.click()
             cancel.wait_for(state="hidden")
             assert request(base, f"/api/emails/{UID}")[0] == 401
-            print("Browser: login, mailbox, card, client preview and cancel")
+            print("Browser: login, mailbox, card, signed server preview and cancel")
         finally:
             engine.close()
 
@@ -151,14 +159,40 @@ def smoke(with_browser, web_dir, port, evidence=None):
             assert request(base, "/api/calendar", token)[0] == 503
             assert request(base, "/api/events", token)[0] == 503
             assert request(base, path + "/send", token, {"preview_token": preview["preview_token"]})[0] == 503
+            # Verify multi-account CRUD, SSRF block, encrypted credentials and user settings persist across restart.
+            code, created_acc = request(base, "/api/accounts", token, {
+                "provider": "imap",
+                "display_name": "Smoke Secondary",
+                "sender": "secondary@example.invalid",
+                "imap_host": "imap.example.com",
+                "imap_port": 993,
+                "imap_username": "secondary@example.invalid",
+                "imap_password": "smoke-secret-password",
+                "sync_interval_seconds": 300,
+            })
+            assert code == 201 and created_acc["has_imap_password"] is True and "imap_password" not in created_acc
+            assert request(base, "/api/accounts", token, {
+                "provider": "imap",
+                "sender": "ssrf@example.invalid",
+                "imap_host": "127.0.0.1",
+                "imap_port": 993,
+            })[0] == 400
+            code, updated_settings = request(base, "/api/settings", token, {
+                "language": "ru",
+                "timezone": "Asia/Almaty",
+                "sync": {"default_interval_seconds": 180},
+            }, method="PATCH")
+            assert code == 200 and updated_settings["timezone"] == "Asia/Almaty"
             if with_browser:
                 browser(base, password, evidence)
                 assert request(base,path,token)[1]["status"]=="draft_ready"
             run("stop")
             run("start")
             assert request(base, path, token)[1]["draft"] == mail["draft"]
+            assert request(base, f"/api/accounts/{created_acc['id']}", token)[1]["has_imap_password"] is True
+            assert request(base, "/api/settings", token)[1]["timezone"] == "Asia/Almaty"
             assert request(base, "/api/calendar", token)[0] == 503
-            print("API: scoped draft and session persisted across restart. External delivery and shared calendar blocked.")
+            print("API: scoped draft, multi-account, settings and session persisted across restart. External delivery and shared calendar blocked.")
         except Exception:
             for name in ("supervisor", "core", "agent", "calendar"):
                 log = instance / (name + ".log")

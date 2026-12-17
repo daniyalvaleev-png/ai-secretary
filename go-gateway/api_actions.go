@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -50,9 +51,10 @@ func writeActionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.As(err, &wrong):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": wrong.Error(), "status": wrong.Status})
-	case errors.Is(err, errStalePreview):
+	case errors.Is(err, errStalePreview), errors.Is(err, errAccountConflict), errors.Is(err, errSettingsConflict):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrBadDraft):
+	case errors.Is(err, ErrBadDraft), errors.Is(err, errInvalidAccount), errors.Is(err, errInvalidSettings),
+		errors.Is(err, errBlockedMailHost), errors.Is(err, errInvalidMailHost):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, &disabled):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -119,29 +121,6 @@ func handleListEmails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, messages)
-}
-
-func handleAccounts(w http.ResponseWriter, r *http.Request) {
-	store := requestStore(r)
-	if raw := r.PathValue("id"); raw != "" {
-		id, ok := parseID(w, raw)
-		if !ok {
-			return
-		}
-		account, err := store.account(r.Context(), id)
-		if err != nil {
-			writeActionError(w, err)
-			return
-		}
-		writeJSON(w, 200, account)
-		return
-	}
-	accounts, err := store.accounts(r.Context())
-	if err != nil {
-		writeActionError(w, err)
-		return
-	}
-	writeJSON(w, 200, accounts)
 }
 
 type messageAction func(http.ResponseWriter, *http.Request, mailStore, scopedMessage)
@@ -262,6 +241,9 @@ func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessa
 	account, err := store.account(r.Context(), m.AccountID)
 	if err != nil {
 		return account, mailPreview{}, err
+	}
+	if account.Archived || !account.Enabled {
+		return account, mailPreview{}, fmt.Errorf("%w: почтовый аккаунт отключён или архивирован", errAccountConflict)
 	}
 	recipient, err := mail.ParseAddress(m.From)
 	if err != nil {

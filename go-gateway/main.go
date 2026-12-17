@@ -139,8 +139,38 @@ func run() error {
 	cleanupSessions()
 
 	state := &integrationState{states: map[string]string{"imap": "blocked", "smtp": "blocked", "gmail": "blocked", "telegram": "blocked"}}
-	app := &App{AgentURL: getenvDefault("AGENT_URL", "http://127.0.0.1:8090"), AgentKey: os.Getenv("AGENT_API_KEY")}
+	secrets, err := newSecretBoxFromEnv()
+	if err != nil {
+		return err
+	}
+	app := &App{
+		AgentURL: getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
+		AgentKey: os.Getenv("AGENT_API_KEY"),
+		Secrets:  secrets,
+	}
 	// Legacy transports operate on global UID state or credentials. No runtime flag can start them.
+	// Scoped multi-account external transports remain off by default until explicitly opted in.
+	if os.Getenv("MAIL_SYNC_ENABLED") == "1" {
+		dialer := newSafeMailDialer(10 * time.Second)
+		analyzer := func(_ context.Context, from, subject, body string) (EmailDecision, error) {
+			return analyzeEmail(cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
+		}
+		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, analyzer)
+		app.ConnectionTester = newRealConnectionTester()
+		state.set("imap", "enabled")
+		startScopedSyncLoop(ctx, app, cfg.Interval)
+	}
+	if os.Getenv("MAIL_SEND_ENABLED") == "1" {
+		dialer := newSafeMailDialer(10 * time.Second)
+		router := newAccountSenderRouter(db, secrets, map[string]AccountMailTransport{
+			"imap": realSMTPTransport{dialer: dialer},
+		})
+		app.SendOwnedMail = router.SendOwnedMail
+		if app.ConnectionTester == nil {
+			app.ConnectionTester = newRealConnectionTester()
+		}
+		state.set("smtp", "enabled")
+	}
 
 	srv := &http.Server{Handler: operationalHandler(app, state, cfg), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}

@@ -71,7 +71,7 @@ func TestGatewayMigrationPreservesLegacyAndCanRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	migrationScalar(t, d, 4, `PRAGMA user_version`)
+	migrationScalar(t, d, len(gatewayMigrations), `PRAGMA user_version`)
 	migrationScalar(t, d, gatewayApplicationID, `PRAGMA application_id`)
 	migrationScalar(t, d, 1, `PRAGMA foreign_keys`)
 	migrationScalar(t, d, "ok", `PRAGMA integrity_check`)
@@ -143,7 +143,7 @@ func TestGatewayMigrationRollsBackInvalidImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recovered.Close()
-	migrationScalar(t, recovered, 4, `PRAGMA user_version`)
+	migrationScalar(t, recovered, len(gatewayMigrations), `PRAGMA user_version`)
 	migrationScalar(t, recovered, 2, `SELECT count(*) FROM emails`)
 	migrationScalar(t, recovered, 2, `SELECT count(*) FROM processed_uids`)
 }
@@ -174,7 +174,7 @@ func TestGatewayMigrationConcurrentOpenAndFutureVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	migrationScalar(t, db, 4, `PRAGMA user_version`)
+	migrationScalar(t, db, len(gatewayMigrations), `PRAGMA user_version`)
 	migrationExec(t, db, `PRAGMA user_version=99`)
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
@@ -281,4 +281,48 @@ func TestGatewayMigrationRejectsUnversionedCalendarFile(t *testing.T) {
 	migrationScalar(t, raw, 0, "PRAGMA user_version")
 	migrationScalar(t, raw, 0, "PRAGMA application_id")
 	migrationScalar(t, raw, 0, "SELECT count(*) FROM sqlite_schema WHERE name = 'emails'")
+}
+
+func TestGatewayMigrationV4ToV5PreservesScopedData(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v4-copy.db")
+	// Build a clean v4 database using the first 4 migrations only.
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.SetMaxOpenConns(1)
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations[:4]); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	migrationExec(t, raw, `INSERT INTO users VALUES(1,'v4-owner','hash',100)`)
+	migrationExec(t, raw, `INSERT INTO mail_accounts(id,owner_id,provider,account_key,sender_address) VALUES(10,1,'imap','primary','v4@example.invalid')`)
+	migrationExec(t, raw, `INSERT INTO mailbox_epochs VALUES(1,10,'INBOX',42)`)
+	migrationExec(t, raw, `INSERT INTO messages(id,owner_id,account_id,folder,uidvalidity,uid,from_addr,subject,body,received_at,status,draft)
+		VALUES(77,1,10,'INBOX',42,5,'sender@example.invalid','Old subject','Old body',500,'draft_ready','saved draft')`)
+	migrationExec(t, raw, `INSERT INTO mail_receipts VALUES(1,10,'INBOX',42,5)`)
+	migrationScalar(t, raw, 4, `PRAGMA user_version`)
+	if err = raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade to v5 and rerun migration to verify idempotency and integrity.
+	for range 2 {
+		upgraded, err := openGatewayDatabase(ctx, path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		migrationScalar(t, upgraded, 5, `PRAGMA user_version`)
+		migrationScalar(t, upgraded, "ok", `PRAGMA integrity_check`)
+		migrationScalar(t, upgraded, 0, `SELECT count(*) FROM pragma_foreign_key_check`)
+		migrationScalar(t, upgraded, 1, `SELECT enabled FROM mail_accounts WHERE id=10`)
+		migrationScalar(t, upgraded, "INBOX", `SELECT folder FROM mail_accounts WHERE id=10`)
+		migrationScalar(t, upgraded, "saved draft", `SELECT draft FROM messages WHERE id=77`)
+		migrationScalar(t, upgraded, "done", `SELECT analysis_status FROM messages WHERE id=77`)
+		if err = upgraded.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

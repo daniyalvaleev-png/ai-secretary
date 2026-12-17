@@ -41,6 +41,13 @@ func validateServiceConfig(cfg Config, addr string) error {
 	if strings.TrimSpace(os.Getenv("AGENT_API_KEY")) == "" {
 		return errors.New("AGENT_API_KEY is required")
 	}
+	if _, err := newSecretBoxFromEnv(); err != nil {
+		return err
+	}
+	if (os.Getenv("MAIL_SYNC_ENABLED") == "1" || os.Getenv("MAIL_SEND_ENABLED") == "1") &&
+		strings.TrimSpace(os.Getenv("MAIL_CREDENTIALS_KEY")) == "" {
+		return errors.New("MAIL_CREDENTIALS_KEY is required when MAIL_SYNC_ENABLED=1 or MAIL_SEND_ENABLED=1")
+	}
 
 	return nil
 }

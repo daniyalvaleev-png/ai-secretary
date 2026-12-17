@@ -25,6 +25,7 @@ var gatewayMigrations = []gatewayMigration{
 	{"owner and IMAP identity", migrateMailIdentity},
 	{"one-time legacy JSON import", importLegacyJSON},
 	{"scoped mail actions and historical adoption", migrateScopedMail},
+	{"multi-account mail, credentials, sync state and user settings", migrateMultiAccountAndSettings},
 }
 
 const gatewayApplicationID = 0x41495347 // AISG

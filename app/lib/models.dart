@@ -2,6 +2,9 @@
 class Email {
   Email({
     required this.uid,
+    this.accountId = 0,
+    this.revision = 1,
+    this.analysisStatus = 'done',
     required this.from,
     required this.subject,
     required this.body,
@@ -20,7 +23,10 @@ class Email {
   });
 
   factory Email.fromJson(Map<String, dynamic> j) => Email(
-    uid: j['uid'] as int,
+    uid: (j['uid'] ?? j['id']) as int,
+    accountId: (j['account_id'] as num?)?.toInt() ?? 0,
+    revision: (j['revision'] as num?)?.toInt() ?? 1,
+    analysisStatus: j['analysis_status'] as String? ?? 'done',
     from: j['from'] as String? ?? '',
     subject: j['subject'] as String? ?? '',
     body: j['body'] as String? ?? '',
@@ -39,6 +45,9 @@ class Email {
   );
 
   final int uid;
+  final int accountId;
+  final int revision;
+  final String analysisStatus;
   final String from;
   final String subject;
   final String body;
@@ -64,6 +73,40 @@ class Email {
 
   bool get canAddToCalendar =>
       meetingStart.isNotEmpty && calendarEventId.isEmpty;
+}
+
+/// Подписанный сервером предпросмотр отправки из GET /api/emails/{id}/preview
+class MailPreview {
+  MailPreview({
+    required this.messageId,
+    required this.accountId,
+    required this.revision,
+    required this.from,
+    required this.to,
+    required this.subject,
+    required this.draft,
+    required this.previewToken,
+  });
+
+  factory MailPreview.fromJson(Map<String, dynamic> j) => MailPreview(
+    messageId: (j['message_id'] as num).toInt(),
+    accountId: (j['account_id'] as num? ?? 0).toInt(),
+    revision: (j['revision'] as num? ?? 1).toInt(),
+    from: j['from'] as String? ?? '',
+    to: j['to'] as String? ?? '',
+    subject: j['subject'] as String? ?? '',
+    draft: j['draft'] as String? ?? '',
+    previewToken: j['preview_token'] as String? ?? '',
+  );
+
+  final int messageId;
+  final int accountId;
+  final int revision;
+  final String from;
+  final String to;
+  final String subject;
+  final String draft;
+  final String previewToken;
 }
 
 /// Событие календаря из GET /api/calendar

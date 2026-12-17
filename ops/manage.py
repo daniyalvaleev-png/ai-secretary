@@ -121,8 +121,9 @@ def supervise(args):
     legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}
     service_envs = {}
     for name in configs:
-        excluded = legacy_credentials | ({"AGENT_API_KEY"} if name == "calendar"
-                                         else {"CALENDAR_API_KEY", "CALENDAR_URL"})
+        excluded = legacy_credentials | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
+                                         else ({"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"} if name == "agent"
+                                               else {"CALENDAR_API_KEY", "CALENDAR_URL"}))
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
     for cwd, command in configs.values():
         if not Path(command[0]).is_file():
@@ -252,7 +253,8 @@ def main():
             file.write((ROOT / ".env.example").read_text(encoding="utf8").replace(
                 "OWNER_LOGIN=\n", f"OWNER_LOGIN={args.owner}\n"
             ).replace("AGENT_API_KEY=\n", f"AGENT_API_KEY={secrets.token_hex(32)}\n")
-              .replace("CALENDAR_API_KEY=\n", f"CALENDAR_API_KEY={secrets.token_hex(32)}\n"))
+              .replace("CALENDAR_API_KEY=\n", f"CALENDAR_API_KEY={secrets.token_hex(32)}\n")
+              .replace("MAIL_CREDENTIALS_KEY=\n", f"MAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\n"))
     elif action == "doctor":
         print(sys.version.split()[0])
         for tool in ("go", "flutter", "docker", "ollama"):

@@ -24,6 +24,9 @@ services:
       WEB_ROOT: /web
       AGENT_URL: http://agent:8090
       OWNER_LOGIN: ${OWNER_LOGIN:?configure OWNER_LOGIN}
+      MAIL_CREDENTIALS_KEY: ${MAIL_CREDENTIALS_KEY:-}
+      MAIL_SYNC_ENABLED: ${MAIL_SYNC_ENABLED:-0}
+      MAIL_SEND_ENABLED: ${MAIL_SEND_ENABLED:-0}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-granite4.2:3b}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-agent,calendar,core,host.docker.internal,localhost,127.0.0.1}

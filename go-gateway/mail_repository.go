@@ -8,12 +8,46 @@ import (
 	"time"
 )
 
+type accountSyncState struct {
+	Folder            string `json:"folder"`
+	Status            string `json:"status"`
+	LastUIDValidity   uint32 `json:"last_uidvalidity"`
+	LastUID           uint32 `json:"last_uid"`
+	LastAttemptAt     string `json:"last_attempt_at,omitempty"`
+	LastSuccessAt     string `json:"last_success_at,omitempty"`
+	LastErrorCode     string `json:"last_error_code,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+	ConsecutiveErrors int    `json:"consecutive_errors"`
+	SyncedMessages    int    `json:"synced_messages"`
+	PendingAI         int    `json:"pending_ai"`
+}
+
 type mailAccount struct {
-	ID       int64  `json:"id"`
-	OwnerID  int64  `json:"-"`
-	Provider string `json:"provider"`
-	Key      string `json:"account_key"`
-	Sender   string `json:"sender"`
+	ID                  int64            `json:"id"`
+	OwnerID             int64            `json:"-"`
+	Provider            string           `json:"provider"`
+	Key                 string           `json:"account_key"`
+	DisplayName         string           `json:"display_name"`
+	Sender              string           `json:"sender"`
+	Enabled             bool             `json:"enabled"`
+	IsDefault           bool             `json:"is_default"`
+	Archived            bool             `json:"archived"`
+	ArchivedAt          string           `json:"archived_at,omitempty"`
+	IMAPHost            string           `json:"imap_host,omitempty"`
+	IMAPPort            int              `json:"imap_port"`
+	IMAPUsername        string           `json:"imap_username,omitempty"`
+	HasIMAPPassword     bool             `json:"has_imap_password"`
+	SMTPHost            string           `json:"smtp_host,omitempty"`
+	SMTPPort            int              `json:"smtp_port"`
+	SMTPUsername        string           `json:"smtp_username,omitempty"`
+	HasSMTPPassword     bool             `json:"has_smtp_password"`
+	Folder              string           `json:"folder"`
+	SyncIntervalSeconds int              `json:"sync_interval_seconds"`
+	MaxPerSync          int              `json:"max_per_sync"`
+	SecretRef           string           `json:"-"`
+	CreatedAt           string           `json:"created_at,omitempty"`
+	UpdatedAt           string           `json:"updated_at,omitempty"`
+	Sync                accountSyncState `json:"sync"`
 }
 
 type scopedMessage struct {
@@ -35,14 +69,45 @@ type scopedMessage struct {
 	Status               string    `json:"status"`
 	Draft                string    `json:"draft"`
 	Revision             int64     `json:"revision"`
+	AnalysisStatus       string    `json:"analysis_status"`
 }
 
 const scopedMessageColumns = `id,account_id,uid,folder,uidvalidity,from_addr,subject,body,received_at,
- urgency,requires_confirmation,suggested_action,suspicious,suspicion_reason,status,draft,revision`
+ urgency,requires_confirmation,suggested_action,suspicious,suspicion_reason,status,draft,revision,analysis_status`
+
+const mailAccountSelectSQL = `SELECT
+ a.id, a.owner_id, a.provider, a.account_key, a.display_name, a.sender_address,
+ a.enabled, a.is_default, a.archived_at,
+ a.imap_host, a.imap_port, a.imap_username,
+ a.smtp_host, a.smtp_port, a.smtp_username,
+ a.folder, a.sync_interval_seconds, a.max_per_sync, a.secret_ref,
+ a.created_at, a.updated_at,
+ EXISTS(SELECT 1 FROM account_secrets s WHERE s.owner_id=a.owner_id AND s.account_id=a.id AND s.kind='imap_password'),
+ EXISTS(SELECT 1 FROM account_secrets s WHERE s.owner_id=a.owner_id AND s.account_id=a.id AND s.kind='smtp_password'),
+ COALESCE(st.status, CASE WHEN a.enabled=1 AND a.archived_at IS NULL THEN 'idle' ELSE 'disabled' END),
+ COALESCE(st.last_uidvalidity, 0),
+ COALESCE(st.last_uid, 0),
+ COALESCE(st.last_attempt_at, 0),
+ COALESCE(st.last_success_at, 0),
+ COALESCE(st.last_error_code, ''),
+ COALESCE(st.last_error, ''),
+ COALESCE(st.consecutive_errors, 0),
+ COALESCE(st.synced_messages, 0),
+ COALESCE(st.pending_ai, 0)
+ FROM mail_accounts a
+ LEFT JOIN mail_account_sync_state st
+   ON st.owner_id=a.owner_id AND st.account_id=a.id AND st.folder=a.folder`
 
 type mailStore struct {
 	db      *sql.DB
 	ownerID int64 // only supplied by the authenticated handler, never by request decoding
+}
+
+func formatUnixOptional(ts int64) string {
+	if ts <= 0 {
+		return ""
+	}
+	return time.Unix(ts, 0).UTC().Format(time.RFC3339)
 }
 
 func scanScopedMessage(row interface{ Scan(...any) error }) (scopedMessage, error) {
@@ -50,7 +115,8 @@ func scanScopedMessage(row interface{ Scan(...any) error }) (scopedMessage, erro
 	var unix int64
 	err := row.Scan(&message.ID, &message.AccountID, &message.SourceUID, &message.Folder, &message.UIDValidity,
 		&message.From, &message.Subject, &message.Body, &unix, &message.Urgency, &message.RequiresConfirmation,
-		&message.SuggestedAction, &message.Suspicious, &message.SuspicionReason, &message.Status, &message.Draft, &message.Revision)
+		&message.SuggestedAction, &message.Suspicious, &message.SuspicionReason, &message.Status, &message.Draft,
+		&message.Revision, &message.AnalysisStatus)
 	message.ClientID = message.ID
 	message.ReceivedAt = time.Unix(unix, 0).UTC()
 	return message, err
@@ -89,13 +155,44 @@ var errAccountNotFound = errors.New("почтовый аккаунт не най
 
 func scanMailAccount(row interface{ Scan(...any) error }) (mailAccount, error) {
 	var account mailAccount
-	err := row.Scan(&account.ID, &account.OwnerID, &account.Provider, &account.Key, &account.Sender)
-	return account, err
+	var enabledInt, defaultInt, hasIMAP, hasSMTP int
+	var archivedAt sql.NullInt64
+	var createdAt, updatedAt int64
+	var lastAttempt, lastSuccess int64
+	err := row.Scan(
+		&account.ID, &account.OwnerID, &account.Provider, &account.Key, &account.DisplayName, &account.Sender,
+		&enabledInt, &defaultInt, &archivedAt,
+		&account.IMAPHost, &account.IMAPPort, &account.IMAPUsername,
+		&account.SMTPHost, &account.SMTPPort, &account.SMTPUsername,
+		&account.Folder, &account.SyncIntervalSeconds, &account.MaxPerSync, &account.SecretRef,
+		&createdAt, &updatedAt,
+		&hasIMAP, &hasSMTP,
+		&account.Sync.Status, &account.Sync.LastUIDValidity, &account.Sync.LastUID,
+		&lastAttempt, &lastSuccess, &account.Sync.LastErrorCode, &account.Sync.LastError,
+		&account.Sync.ConsecutiveErrors, &account.Sync.SyncedMessages, &account.Sync.PendingAI,
+	)
+	if err != nil {
+		return account, err
+	}
+	account.Enabled = enabledInt != 0
+	account.IsDefault = defaultInt != 0
+	account.HasIMAPPassword = hasIMAP != 0
+	account.HasSMTPPassword = hasSMTP != 0
+	if archivedAt.Valid {
+		account.Archived = true
+		account.ArchivedAt = formatUnixOptional(archivedAt.Int64)
+	}
+	account.CreatedAt = formatUnixOptional(createdAt)
+	account.UpdatedAt = formatUnixOptional(updatedAt)
+	account.Sync.Folder = account.Folder
+	account.Sync.LastAttemptAt = formatUnixOptional(lastAttempt)
+	account.Sync.LastSuccessAt = formatUnixOptional(lastSuccess)
+	return account, nil
 }
 
 func (s mailStore) account(ctx context.Context, id int64) (mailAccount, error) {
-	account, err := scanMailAccount(s.db.QueryRowContext(ctx, `SELECT id,owner_id,provider,account_key,sender_address
-    FROM mail_accounts WHERE owner_id=? AND id=?`, s.ownerID, id))
+	account, err := scanMailAccount(s.db.QueryRowContext(ctx, mailAccountSelectSQL+
+		` WHERE a.owner_id=? AND a.id=?`, s.ownerID, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return account, errAccountNotFound
 	}
@@ -103,8 +200,16 @@ func (s mailStore) account(ctx context.Context, id int64) (mailAccount, error) {
 }
 
 func (s mailStore) accounts(ctx context.Context) ([]mailAccount, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_id,provider,account_key,sender_address
-    FROM mail_accounts WHERE owner_id=? ORDER BY id`, s.ownerID)
+	return s.accountsWithArchived(ctx, false)
+}
+
+func (s mailStore) accountsWithArchived(ctx context.Context, includeArchived bool) ([]mailAccount, error) {
+	query := mailAccountSelectSQL + ` WHERE a.owner_id=?`
+	if !includeArchived {
+		query += ` AND a.archived_at IS NULL`
+	}
+	query += ` ORDER BY a.archived_at IS NOT NULL, a.is_default DESC, a.id ASC`
+	rows, err := s.db.QueryContext(ctx, query, s.ownerID)
 	if err != nil {
 		return nil, err
 	}

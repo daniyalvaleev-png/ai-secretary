@@ -54,20 +54,30 @@ class ApiClient {
     final uri = Uri.parse('$baseUrl$path');
     final http.Response resp;
     try {
-      resp = method == 'GET'
-          ? await _http.get(uri, headers: _headers)
-          : await _http.post(
-              uri,
-              headers: _headers,
-              body: body == null ? null : jsonEncode(body),
-            );
+      final encoded = body == null ? null : jsonEncode(body);
+      resp = switch (method) {
+        'GET' => await _http.get(uri, headers: _headers),
+        'PUT' => await _http.put(uri, headers: _headers, body: encoded),
+        'PATCH' => await _http.patch(uri, headers: _headers, body: encoded),
+        'DELETE' => await _http.delete(uri, headers: _headers, body: encoded),
+        _ => await _http.post(uri, headers: _headers, body: encoded),
+      };
     } catch (_) {
       throw ApiException(0, 'Шлюз недоступен — он запущен? ($baseUrl)');
     }
 
     // Явно UTF-8, иначе кириллица превращается в кракозябры
     final text = utf8.decode(resp.bodyBytes);
-    final data = text.isEmpty ? null : jsonDecode(text);
+    dynamic data;
+    if (text.isNotEmpty) {
+      try {
+        data = jsonDecode(text);
+      } catch (_) {
+        if (resp.statusCode < 400) {
+          throw ApiException(resp.statusCode, 'Некорректный ответ сервера');
+        }
+      }
+    }
 
     if (resp.statusCode >= 400) {
       final message = data is Map && data['error'] is String
@@ -122,6 +132,20 @@ class ApiClient {
 
   Future<Email> editDraft(int uid, String draft) async => Email.fromJson(
     await _send('POST', '/api/emails/$uid/draft', body: {'draft': draft}),
+  );
+
+  /// Получить подписанный сервером предпросмотр отправки с preview_token
+  Future<MailPreview> preview(int uid) async => MailPreview.fromJson(
+    await _send('GET', '/api/emails/$uid/preview') as Map<String, dynamic>,
+  );
+
+  /// Отправить ответ, подтвердив конкретный preview_token от сервера
+  Future<Email> send(int uid, String previewToken) async => Email.fromJson(
+    await _send(
+      'POST',
+      '/api/emails/$uid/send',
+      body: {'preview_token': previewToken},
+    ),
   );
 
   // --- Лента событий ---

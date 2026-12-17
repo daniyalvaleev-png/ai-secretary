@@ -14,7 +14,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 class FakeGateway {
   final requests = <String>[];
   final hosts = <String>[];
+  final sendTokens = <String>[];
   bool failSend = false;
+  bool staleSendToken = false;
 
   // Лента событий: запрос «что нового?» висит, пока тест не вызовет push — как настоящий long polling
   final _events = <Map<String, dynamic>>[];
@@ -30,6 +32,9 @@ class FakeGateway {
   final emails = <int, Map<String, dynamic>>{
     7: {
       'uid': 7,
+      'id': 7,
+      'account_id': 11,
+      'revision': 1,
       'from': 'friend@mail.ru',
       'subject': 'Кино',
       'body': 'го завтра в кино в 15:00?',
@@ -115,7 +120,32 @@ class FakeGateway {
           e['status'] = 'drafting';
         case 'draft':
           e['draft'] = jsonDecode(req.body)['draft'];
+          e['revision'] = ((e['revision'] as int?) ?? 1) + 1;
+        case 'preview':
+          final rev = (e['revision'] as int?) ?? 1;
+          final token = 'tok-${e['uid']}-r$rev';
+          return _json({
+            'message_id': e['uid'],
+            'account_id': e['account_id'] ?? 11,
+            'revision': rev,
+            'from': 'owner@example.invalid',
+            'to': e['from'],
+            'subject': 'Re: ${e['subject']}',
+            'draft': e['draft'],
+            'preview_token': token,
+          });
         case 'send':
+          final body = req.body.isEmpty
+              ? <String, dynamic>{}
+              : jsonDecode(req.body) as Map<String, dynamic>;
+          final got = body['preview_token'] as String? ?? '';
+          final expected = 'tok-${e['uid']}-r${(e['revision'] as int?) ?? 1}';
+          sendTokens.add(got);
+          if (staleSendToken || got != expected) {
+            return _json({
+              'error': 'письмо или черновик изменились, обновите предпросмотр',
+            }, 409);
+          }
           e['status'] = failSend ? 'sending' : 'sent';
         case 'not_spam':
           e['status'] = 'pending';
@@ -199,11 +229,18 @@ void main() {
       'Привет! Давай в 15:30.',
       reason: 'сначала сохраняется правка',
     );
+    expect(find.textContaining('От: owner@example.invalid'), findsNothing);
     expect(
       gw.requests.indexOf('POST /api/emails/7/draft') <
+          gw.requests.indexOf('GET /api/emails/7/preview'),
+      isTrue,
+    );
+    expect(
+      gw.requests.indexOf('GET /api/emails/7/preview') <
           gw.requests.indexOf('POST /api/emails/7/send'),
       isTrue,
     );
+    expect(gw.sendTokens, ['tok-7-r2']);
     expect(find.text('Отправлено'), findsOneWidget);
   });
 
@@ -399,5 +436,41 @@ void main() {
     expect(find.text('Войти'), findsOneWidget);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('session_token'), isNull);
+  });
+
+  testWidgets('предпросмотр показывает отправителя и передаёт preview_token', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..staleSendToken = true;
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Согласовано';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Отправить'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('От: owner@example.invalid'), findsOneWidget);
+    expect(find.textContaining('Кому: friend@mail.ru'), findsOneWidget);
+    expect(find.textContaining('Тема: Re: Кино'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Отправить').last);
+    await tester.pumpAndSettle();
+
+    expect(gw.sendTokens, ['tok-7-r1']);
+    expect(
+      find.text('письмо или черновик изменились, обновите предпросмотр'),
+      findsOneWidget,
+    );
+    expect(gw.emails[7]!['status'], 'draft_ready');
+    await tester.pump(const Duration(seconds: 5));
   });
 }

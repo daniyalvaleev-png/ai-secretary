@@ -82,6 +82,7 @@ const _statusLabels = {
   'draft_ready': 'Черновик готов',
   'draft_failed': 'Черновик не вышел',
   'sending': 'Отправляю…',
+  'send_unknown': 'Требует проверки',
   'sent': 'Отправлено',
   'rejected': 'Отклонено',
   'skipped': 'Без ответа',
@@ -104,7 +105,7 @@ String statusLabel(String status) => _statusLabels[status] ?? status;
           ? (const Color(0xFFFFF1CC), const Color(0xFF7A4F00))
           : (const Color(0xFF3D2E00), const Color(0xFFFFD27A)),
     'draft_ready' => (s.primaryContainer, s.onPrimaryContainer),
-    'draft_failed' => (s.errorContainer, s.onErrorContainer),
+    'draft_failed' || 'send_unknown' => (s.errorContainer, s.onErrorContainer),
     'drafting' || 'sending' => (s.secondaryContainer, s.onSecondaryContainer),
     'sent' || 'done' || 'approved' || 'confirmed' =>
       light
