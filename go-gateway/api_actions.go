@@ -1,108 +1,347 @@
 package main
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
+	"net/mail"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-// HTTP-обёртки над действиями App. Логики тут нет — только перевод ошибок в HTTP-коды.
-//
-// Долгие действия (confirm, redraft, send, calendar) отвечают 202 Accepted сразу:
-// работа идёт в фоне, а приложение узнаёт результат, перечитывая письмо (GET /api/emails/{uid}).
+var errStalePreview = errors.New("письмо или черновик изменились, обновите предпросмотр")
 
-type actionHandlers struct {
-	app *App
+type mailAPI struct {
+	app        *App
+	previewKey [32]byte
 }
 
-// writeActionError: какая ошибка действия каким HTTP-кодом
+type mailPreview struct {
+	MessageID int64  `json:"message_id"`
+	AccountID int64  `json:"account_id"`
+	Revision  int64  `json:"revision"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Subject   string `json:"subject"`
+	Draft     string `json:"draft"`
+	Token     string `json:"preview_token,omitempty"`
+}
+
+func newMailAPI(app *App) *mailAPI {
+	api := &mailAPI{app: app}
+	rand.Read(api.previewKey[:])
+	return api
+}
+
 func writeActionError(w http.ResponseWriter, err error) {
 	var wrong ErrWrongStatus
-	var notConfigured ErrNotConfigured
-
+	var disabled ErrNotConfigured
 	switch {
-	case errors.Is(err, ErrEmailNotFound):
+	case errors.Is(err, ErrEmailNotFound), errors.Is(err, errAccountNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.As(err, &wrong):
-		// 409 Conflict + текущий статус — приложение поймёт, что письмо уже кто-то обработал
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "status": wrong.Status})
-	case errors.Is(err, ErrNoMeeting), errors.Is(err, ErrAlreadyInCalendar):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": wrong.Error(), "status": wrong.Status})
+	case errors.Is(err, errStalePreview):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrBadDraft):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.As(err, &notConfigured):
+	case errors.As(err, &disabled):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
-		log.Printf("⚠️ API: %v", err)
+		log.Print("scoped mail operation failed")
 		writeError(w, http.StatusInternalServerError, "внутренняя ошибка")
 	}
 }
 
-// handle превращает действие App в обработчик: POST /api/emails/{uid}/<действие> → письмо в новом статусе
-func (h *actionHandlers) handle(action func(uint32) (StoredEmail, error), okStatus int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok := parseUID(w, r)
+func requestStore(r *http.Request) mailStore {
+	return mailStore{db: db, ownerID: currentUser(r).ID}
+}
+
+func parseID(w http.ResponseWriter, value string) (int64, bool) {
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, "идентификатор должен быть положительным целым")
+		return 0, false
+	}
+	return id, true
+}
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func handleListEmails(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	store := requestStore(r)
+	filters := r.URL.Query()
+	status, query := filters.Get("status"), strings.TrimSpace(filters.Get("q"))
+	if status != "" && !allowedStatuses[status] {
+		writeError(w, 400, "неизвестный status")
+		return
+	}
+	if utf8.RuneCountInString(query) > 256 {
+		writeError(w, 400, "запрос поиска длиннее 256 символов")
+		return
+	}
+	limit := 50
+	if raw := filters.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 500 {
+			writeError(w, 400, "limit — число от 1 до 500")
+			return
+		}
+		limit = n
+	}
+	var accountID int64
+	if raw := filters.Get("account_id"); raw != "" {
+		id, ok := parseID(w, raw)
 		if !ok {
 			return
 		}
-
-		e, err := action(uid)
-		if err != nil {
+		if _, err := store.account(ctx, id); err != nil {
 			writeActionError(w, err)
 			return
 		}
-		writeJSON(w, okStatus, e)
+		accountID = id
 	}
-}
-
-// POST /api/emails/{uid}/draft {"draft":"..."} — поправить черновик перед отправкой
-func (h *actionHandlers) editDraft(w http.ResponseWriter, r *http.Request) {
-	uid, ok := parseUID(w, r)
-	if !ok {
-		return
-	}
-
-	var req struct {
-		Draft string `json:"draft"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "тело должно быть JSON: {\"draft\":\"...\"}")
-		return
-	}
-
-	e, err := h.app.EditDraft(uid, req.Draft)
+	messages, err := store.list(ctx, accountID, status, query, limit)
 	if err != nil {
 		writeActionError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, e)
+	writeJSON(w, 200, messages)
 }
 
-// GET /api/calendar?from=2026-11-16&to=2026-11-22 — события за период (по умолчанию: сегодня + 7 дней)
-func (h *actionHandlers) listCalendar(w http.ResponseWriter, r *http.Request) {
-	if h.app.Calendar == nil {
-		writeActionError(w, ErrNotConfigured{"календарь (нет CALENDAR_API_KEY в .env)"})
+func handleAccounts(w http.ResponseWriter, r *http.Request) {
+	store := requestStore(r)
+	if raw := r.PathValue("id"); raw != "" {
+		id, ok := parseID(w, raw)
+		if !ok {
+			return
+		}
+		account, err := store.account(r.Context(), id)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		writeJSON(w, 200, account)
 		return
 	}
-
-	from := r.URL.Query().Get("from")
-	to := r.URL.Query().Get("to")
-	if from == "" {
-		from = time.Now().Format("2006-01-02")
-	}
-	if to == "" {
-		to = time.Now().AddDate(0, 0, 7).Format("2006-01-02")
-	}
-
-	events, err := h.app.Calendar.ListEvents(r.Context(), from, to)
+	accounts, err := store.accounts(r.Context())
 	if err != nil {
-		// Ошибки календаря (кривая дата, протухший токен Google) — это 502: сломался сервис за нами, а не запрос
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeActionError(w, err)
 		return
 	}
-	if events == nil {
-		events = []calendarEvent{}
+	writeJSON(w, 200, accounts)
+}
+
+type messageAction func(http.ResponseWriter, *http.Request, mailStore, scopedMessage)
+
+// Resolve under the session owner before doing validation that could distinguish
+// missing from foreign resources, and scope every subsequent write independently.
+func withMessage(action messageAction) http.Handler {
+	return requireSession(func(w http.ResponseWriter, r *http.Request) {
+		id, ok := parseID(w, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		store := requestStore(r)
+		message, err := store.get(r.Context(), id)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		action(w, r, store, message)
+	})
+}
+
+func getMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
+	writeJSON(w, 200, message)
+}
+
+func changeMessageStatus(to string, from ...string) messageAction {
+	return func(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
+		updated, err := store.update(r.Context(), message.ID, 0, "status=?", []any{to}, from...)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		writeJSON(w, 200, updated)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "events": events})
+}
+
+func deleteMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
+	_, err := store.update(r.Context(), message.ID, 0, "deleted_at=unixepoch()", nil,
+		"pending", "confirmed", "rejected", "done", "drafting", "draft_ready", "draft_failed", "approved", "skipped", "sent", "spam")
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeMailInput(w http.ResponseWriter, r *http.Request, target any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		writeError(w, 400, "недопустимые поля или формат JSON")
+		return false
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		writeError(w, 400, "ожидается один объект JSON")
+		return false
+	}
+	return true
+}
+
+func editMessageDraft(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
+	var input struct {
+		Draft string `json:"draft"`
+	}
+	if !decodeMailInput(w, r, &input) {
+		return
+	}
+	draft := strings.TrimSpace(input.Draft)
+	if draft == "" || utf8.RuneCountInString(draft) > 5000 {
+		writeActionError(w, ErrBadDraft)
+		return
+	}
+	updated, err := store.update(r.Context(), message.ID, message.Revision, "status='draft_ready',draft=?", []any{draft},
+		"pending", "draft_failed", "draft_ready")
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	writeJSON(w, 200, updated)
+}
+
+func (api *mailAPI) draft(from ...string) messageAction {
+	return func(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
+		if api.app.AgentURL == "" || api.app.AgentKey == "" {
+			writeActionError(w, ErrNotConfigured{"изолированный агент черновиков"})
+			return
+		}
+		claimed, err := store.update(r.Context(), message.ID, message.Revision, "status='drafting'", nil, from...)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		api.app.background(func() {
+			result, err := requestScopedDraft(api.app.AgentURL, api.app.AgentKey, claimed)
+			status, draft := "draft_failed", claimed.Draft
+			if err == nil && result.UID == claimed.ID && result.Problems == "" && strings.TrimSpace(result.Draft) != "" && utf8.RuneCountInString(result.Draft) <= 5000 {
+				status, draft = "draft_ready", result.Draft
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err = store.update(ctx, claimed.ID, claimed.Revision, "status=?,draft=?", []any{status, draft}, "drafting"); err != nil {
+				log.Print("scoped draft result was not recorded")
+			}
+		})
+		writeJSON(w, 202, claimed)
+	}
+}
+
+func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessage) (mailAccount, mailPreview, error) {
+	if m.Status != "draft_ready" {
+		return mailAccount{}, mailPreview{}, ErrWrongStatus{m.Status}
+	}
+	if strings.TrimSpace(m.Draft) == "" {
+		return mailAccount{}, mailPreview{}, ErrBadDraft
+	}
+	account, err := store.account(r.Context(), m.AccountID)
+	if err != nil {
+		return account, mailPreview{}, err
+	}
+	recipient, err := mail.ParseAddress(m.From)
+	if err != nil {
+		return account, mailPreview{}, errors.New("invalid stored recipient")
+	}
+	subject := m.Subject
+	if !strings.HasPrefix(strings.ToLower(subject), "re:") {
+		subject = "Re: " + subject
+	}
+	preview := mailPreview{MessageID: m.ID, AccountID: m.AccountID, Revision: m.Revision,
+		From: account.Sender, To: recipient.Address, Subject: subject, Draft: m.Draft}
+	payload, err := json.Marshal(preview)
+	if err != nil {
+		return account, mailPreview{}, err
+	}
+	mac := hmac.New(sha256.New, api.previewKey[:])
+	mac.Write([]byte(hashToken(bearerToken(r))))
+	mac.Write([]byte(strconv.FormatInt(store.ownerID, 10)))
+	mac.Write(payload)
+	preview.Token = hex.EncodeToString(mac.Sum(nil))
+	return account, preview, nil
+}
+
+func (api *mailAPI) preview(w http.ResponseWriter, r *http.Request, store mailStore, m scopedMessage) {
+	_, preview, err := api.buildPreview(r, store, m)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	writeJSON(w, 200, preview)
+}
+
+func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore, m scopedMessage) {
+	// The old process-wide Mailer is deliberately never used by this handler.
+	if api.app.SendOwnedMail == nil {
+		writeActionError(w, ErrNotConfigured{"отправка для почтового аккаунта"})
+		return
+	}
+	var input struct {
+		PreviewToken string `json:"preview_token"`
+	}
+	if !decodeMailInput(w, r, &input) {
+		return
+	}
+	account, preview, err := api.buildPreview(r, store, m)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	if !hmac.Equal([]byte(input.PreviewToken), []byte(preview.Token)) {
+		writeActionError(w, errStalePreview)
+		return
+	}
+	if _, err = mail.ParseAddress(account.Sender); err != nil {
+		writeActionError(w, ErrNotConfigured{"адрес отправителя почтового аккаунта"})
+		return
+	}
+	claimed, err := store.update(r.Context(), m.ID, m.Revision, "status='sending'", nil, "draft_ready")
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	preview.Token = ""
+	api.app.background(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := api.app.SendOwnedMail(ctx, account, preview)
+		cancel()
+		outcome := "sent"
+		if err != nil {
+			outcome = "send_unknown"
+		} // an external side effect may already have occurred
+		done, release := context.WithTimeout(context.Background(), 5*time.Second)
+		defer release()
+		if _, err = store.update(done, claimed.ID, claimed.Revision, "status=?", []any{outcome}, "sending"); err != nil {
+			log.Print("scoped send result was not recorded")
+		}
+	})
+	writeJSON(w, 202, claimed)
+}
+
+func unavailableScopedIntegration(w http.ResponseWriter, r *http.Request) {
+	writeError(w, 503, "интеграция заблокирована до изоляции владельцев")
 }

@@ -19,21 +19,9 @@ type SQLiteCalendar struct {
 }
 
 func NewSQLiteCalendar(path string, loc *time.Location) (*SQLiteCalendar, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := openCalendarDatabase(context.Background(), path, false)
 	if err != nil {
 		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-
-	// Время храним в unix-секундах: так сравнение «пересекается ли» — простое сравнение чисел
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS events (
-		id          TEXT    PRIMARY KEY,
-		title       TEXT    NOT NULL,
-		start_unix  INTEGER NOT NULL,
-		end_unix    INTEGER NOT NULL,
-		description TEXT    NOT NULL DEFAULT ''
-	)`); err != nil {
-		return nil, fmt.Errorf("создание таблицы: %w", err)
 	}
 
 	return &SQLiteCalendar{db: db, loc: loc}, nil
@@ -44,7 +32,7 @@ func (c *SQLiteCalendar) Close() error { return c.db.Close() }
 func (c *SQLiteCalendar) ListEvents(ctx context.Context, from, to time.Time) ([]Event, error) {
 	// Событие пересекается с [from, to), если начинается раньше to и заканчивается позже from
 	rows, err := c.db.QueryContext(ctx, `SELECT id, title, start_unix, end_unix, description
-		FROM events WHERE start_unix < ? AND end_unix > ? ORDER BY start_unix`,
+		FROM events WHERE owner_id IS NULL AND start_unix < ? AND end_unix > ? ORDER BY start_unix`,
 		to.Unix(), from.Unix())
 	if err != nil {
 		return nil, err
@@ -88,7 +76,7 @@ func (c *SQLiteCalendar) CreateEvent(ctx context.Context, e Event) (Event, error
 }
 
 func (c *SQLiteCalendar) DeleteEvent(ctx context.Context, id string) error {
-	res, err := c.db.ExecContext(ctx, `DELETE FROM events WHERE id = ?`, id)
+	res, err := c.db.ExecContext(ctx, `DELETE FROM events WHERE id = ? AND owner_id IS NULL`, id)
 	if err != nil {
 		return err
 	}

@@ -84,6 +84,32 @@ func createUser(login, password string) error {
 }
 
 // setPassword меняет пароль и выкидывает пользователя со всех устройств
+// Check and register atomically so two concurrent setup commands cannot claim the same data directory.
+func createInitialOwner(login, password string) error {
+	login, err := validateCredentials(login, password)
+	if err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	if err != nil {
+		return err
+	}
+	result, err := db.Exec(`INSERT INTO users(login,password_hash,created_at)
+ SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM users) AND NOT EXISTS(SELECT 1 FROM emails)
+ AND NOT EXISTS(SELECT 1 FROM processed_uids)`, login, string(hash), time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("database is already in use; no owner was created")
+	}
+	return nil
+}
+
 func setPassword(login, password string) error {
 	login, err := validateCredentials(login, password)
 	if err != nil {
@@ -203,8 +229,9 @@ func bearerToken(r *http.Request) string {
 // requireSession пускает только с действующей сессией и кладёт пользователя в контекст запроса
 func requireSession(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		u, ok := userBySession(bearerToken(r))
-		if !ok {
+		if !ok || (ownerLogin != "" && u.Login != ownerLogin) {
 			writeError(w, http.StatusUnauthorized, "нужно войти: POST /api/login")
 			return
 		}
@@ -297,7 +324,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	u, ok := checkPassword(req.Login, req.Password)
-	if !ok {
+	if !ok || (ownerLogin != "" && u.Login != ownerLogin) {
 		a.perLogin.fail(loginKey)
 		a.perIP.fail(ipKey)
 		log.Printf("🔒 Неудачный вход: %q с %s", req.Login, clientIP(r))

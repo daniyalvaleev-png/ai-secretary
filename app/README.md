@@ -1,17 +1,12 @@
-# secretary_app
+# Клиент ИИ-секретаря
 
-A new Flutter project.
+Один Flutter-клиент для Web, Android и Windows. Локальный Web в v0.2.0 собирается с пустым `API_URL` и обращается к Core по тому же адресу. Нативные клиенты по умолчанию используют `http://127.0.0.1:8080`. Для Android при локальной разработке доступен `adb reverse tcp:8080 tcp:8080` и проверка на физическом устройстве. Подробности запуска всей системы приведены в [README проекта](../README.md).
 
-## Getting Started
+```powershell
+flutter pub get --enforce-lockfile
+flutter analyze --no-pub
+flutter test --no-pub
+flutter build apk --debug --no-pub --target-platform android-arm64
+```
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Release-конфигурация пока использует отладочную подпись. Публикация Android остаётся задачей последующего этапа.

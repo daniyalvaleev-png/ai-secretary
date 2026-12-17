@@ -19,13 +19,30 @@ func runUserCommand(cmd string, args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("укажи логин: go run . %s <логин>", cmd)
 	}
-	login := args[0]
+	login := strings.ToLower(strings.TrimSpace(args[0]))
+	if !loginRe.MatchString(ownerLogin) || ownerLogin != login {
+		return fmt.Errorf("command requires the explicit matching OWNER_LOGIN")
+	}
+	if cmd == "reset-password" {
+		if _, err := os.Stat(dbFile); err != nil {
+			return fmt.Errorf("existing database required")
+		}
+	}
 
 	if err := initDB(); err != nil {
 		return fmt.Errorf("база: %w", err)
 	}
 	defer db.Close()
 
+	if cmd == "create-user" {
+		var count int
+		if err := db.QueryRow("SELECT (SELECT count(*) FROM users)+(SELECT count(*) FROM emails)+(SELECT count(*) FROM processed_uids)").Scan(&count); err != nil || count != 0 {
+			return fmt.Errorf("owner can only be created on an empty gateway database")
+		}
+		if os.Getenv("CALENDAR_BACKEND") == "google" {
+			return fmt.Errorf("initialise a local owner before connecting a Google calendar")
+		}
+	}
 	password, err := readNewPassword()
 	if err != nil {
 		return err
@@ -33,7 +50,7 @@ func runUserCommand(cmd string, args []string) error {
 
 	switch cmd {
 	case "create-user":
-		if err := createUser(login, password); err != nil {
+		if err := createInitialOwner(login, password); err != nil {
 			return err
 		}
 		fmt.Printf("✅ Пользователь %s создан. Вход: POST /api/login\n", strings.ToLower(login))

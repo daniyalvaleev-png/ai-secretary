@@ -27,12 +27,13 @@ type Notifier interface {
 
 // App — всё, что нужно действиям. Пустые поля значат «не настроено».
 type App struct {
-	AgentURL string
-	AgentKey string // AGENT_API_KEY — пропуск к агенту
-	Mailer   ReplySender
-	Calendar *CalendarClient
-	Notify   Notifier
-	Events   *EventHub // лента для приложения: смена статусов попадает туда сразу
+	AgentURL      string
+	AgentKey      string // AGENT_API_KEY — пропуск к агенту
+	Mailer        ReplySender
+	SendOwnedMail func(context.Context, mailAccount, mailPreview) error
+	Calendar      *CalendarClient
+	Notify        Notifier
+	Events        *EventHub // лента для приложения: смена статусов попадает туда сразу
 
 	wg sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться
 }

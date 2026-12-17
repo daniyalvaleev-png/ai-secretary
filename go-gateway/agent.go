@@ -9,17 +9,22 @@ import (
 )
 
 // Модель на CPU думает до минуты, а граф может сделать до 3 попыток — даём с запасом
-var agentHTTP = &http.Client{Timeout: 5 * time.Minute}
+var agentHTTP = &http.Client{
+	Timeout: 5 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 type draftRequest struct {
-	UID     uint32 `json:"uid"`
+	UID     int64  `json:"uid"`
 	Sender  string `json:"sender"`
 	Subject string `json:"subject"`
 	Body    string `json:"body"`
 }
 
 type draftResponse struct {
-	UID          uint32        `json:"uid"`
+	UID          int64         `json:"uid"`
 	Draft        string        `json:"draft"`
 	Attempts     int           `json:"attempts"`
 	Problems     string        `json:"problems"`
@@ -37,17 +42,20 @@ type draftMeeting struct {
 // requestDraft просит Python-агента (LangGraph) написать черновик ответа.
 // apiKey — общий секрет AGENT_API_KEY: без него агент не отвечает никому, кроме шлюза.
 func requestDraft(agentURL, apiKey string, e StoredEmail) (draftResponse, error) {
-	body, err := json.Marshal(draftRequest{
-		UID:     e.UID,
-		Sender:  e.From,
-		Subject: e.Subject,
-		Body:    e.Body,
-	})
+	return requestAgentDraft(agentURL, apiKey, "/draft", draftRequest{UID: int64(e.UID), Sender: e.From, Subject: e.Subject, Body: e.Body})
+}
+
+func requestScopedDraft(agentURL, apiKey string, message scopedMessage) (draftResponse, error) {
+	return requestAgentDraft(agentURL, apiKey, "/draft/scoped", draftRequest{UID: message.ID, Sender: message.From, Subject: message.Subject, Body: message.Body})
+}
+
+func requestAgentDraft(agentURL, apiKey, path string, input draftRequest) (draftResponse, error) {
+	body, err := json.Marshal(input)
 	if err != nil {
 		return draftResponse{}, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, agentURL+"/draft", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, agentURL+path, bytes.NewReader(body))
 	if err != nil {
 		return draftResponse{}, err
 	}

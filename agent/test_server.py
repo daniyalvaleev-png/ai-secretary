@@ -16,7 +16,8 @@ import server  # noqa: E402
 LETTER = {"uid": 7, "sender": "a@b.ru", "subject": "Кино", "body": "го в кино?"}
 
 
-def fake_make_draft(sender, subject, body):
+def fake_make_draft(sender, subject, body, *, use_calendar):
+    assert not use_calendar
     return {"draft": "Привет! Давай.", "attempts": 1, "problems": "", "meeting": None, "calendar_note": ""}
 
 
@@ -30,16 +31,19 @@ class TestAgentKey(unittest.TestCase):
         server.make_draft = self._orig
 
     def test_without_key(self):
-        self.assertEqual(self.client.post("/draft", json=LETTER).status_code, 401)
+        self.assertEqual(self.client.post("/draft/scoped", json=LETTER).status_code, 401)
 
     def test_wrong_key(self):
-        r = self.client.post("/draft", json=LETTER, headers={"Authorization": "Bearer wrong-key"})
+        r = self.client.post("/draft/scoped", json=LETTER, headers={"Authorization": "Bearer wrong-key"})
         self.assertEqual(r.status_code, 401)
 
     def test_right_key(self):
-        r = self.client.post("/draft", json=LETTER, headers={"Authorization": "Bearer test-key"})
+        r = self.client.post("/draft/scoped", json=LETTER, headers={"Authorization": "Bearer test-key"})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["draft"], "Привет! Давай.")
+
+    def test_legacy_draft_route_is_closed(self):
+        self.assertEqual(self.client.post("/draft", json=LETTER, headers={"Authorization": "Bearer test-key"}).status_code, 404)
 
     def test_health_is_open(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
@@ -51,7 +55,7 @@ class TestAgentKey(unittest.TestCase):
 
     def test_too_long_letter(self):
         big = dict(LETTER, body="а" * 30000)
-        r = self.client.post("/draft", json=big, headers={"Authorization": "Bearer test-key"})
+        r = self.client.post("/draft/scoped", json=big, headers={"Authorization": "Bearer test-key"})
         self.assertEqual(r.status_code, 422)
 
 

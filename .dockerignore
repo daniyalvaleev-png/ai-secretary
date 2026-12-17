@@ -1,0 +1,15 @@
+**
+!go-gateway/
+!go-gateway/*.go
+!go-gateway/go.mod
+!go-gateway/go.sum
+!calendar-mcp/
+!calendar-mcp/*.go
+!calendar-mcp/go.mod
+!calendar-mcp/go.sum
+!agent/
+!agent/*.py
+!agent/requirements*.txt
+!ops/
+!ops/snapshot.py
+!ops/probe.go

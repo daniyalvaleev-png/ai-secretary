@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -10,12 +12,16 @@ import (
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
+	"net"
+	"net/http"
 	"net/mail"
 	"os"
+	"os/signal"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -46,8 +52,8 @@ type Config struct {
 func loadConfig() Config {
 	interval, err := time.ParseDuration(getenvDefault("CHECK_INTERVAL", "2m"))
 	if err != nil {
-		log.Printf("⚠️ Кривой CHECK_INTERVAL, ставлю 2m")
-		interval = 2 * time.Minute
+		log.Printf("Invalid CHECK_INTERVAL")
+		interval = 0
 	}
 
 	return Config{
@@ -63,110 +69,101 @@ func loadConfig() Config {
 }
 
 func main() {
-	// Разовая команда: go run . gmail-auth — вход ботом в Google и сохранение token.json
-	if len(os.Args) > 1 && os.Args[1] == "gmail-auth" {
-		if err := runGmailAuth(); err != nil {
-			log.Fatalf("❌ %v", err)
+	if len(os.Args) > 1 && os.Args[1] == "migrate-db" {
+		if len(os.Args) != 3 {
+			log.Fatal("usage: migrate-db <existing SQLite file>")
+		}
+		if err := migrateGatewayCopy(os.Args[2]); err != nil {
+			log.Fatal(err)
 		}
 		return
 	}
-	// Разовые команды для пользователей API: go run . create-user <логин> / reset-password <логин>
-	if len(os.Args) > 1 && (os.Args[1] == "create-user" || os.Args[1] == "reset-password") {
-		if err := runUserCommand(os.Args[1], os.Args[2:]); err != nil {
-			log.Fatalf("❌ %v", err)
+	if len(os.Args) > 1 && os.Args[1] == "adopt-legacy" {
+		if err := runLegacyAdoption(os.Args[2:]); err != nil {
+			log.Fatal(err)
 		}
 		return
 	}
-	if err := godotenv.Load(); err != nil {
-		log.Fatal("Ошибка загрузки .env файла. Убедись, что он лежит в той же папке")
+	if os.Getenv("SECRETARY_MANAGED") != "1" {
+		if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Fatal("invalid local .env")
+		}
 	}
+	ownerLogin = strings.ToLower(strings.TrimSpace(os.Getenv("OWNER_LOGIN")))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "gmail-auth":
+			if err := runGmailAuth(); err != nil {
+				log.Fatal(err)
+			}
+			return
+		case "create-user", "reset-password":
+			if err := runUserCommand(os.Args[1], os.Args[2:]); err != nil {
+				log.Fatal(err)
+			}
+			return
+		default:
+			log.Fatal("unknown command")
+		}
+	}
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
 
+func run() error {
 	cfg := loadConfig()
-
+	addr := getenvDefault("API_ADDR", "127.0.0.1:8080")
+	if err := validateServiceConfig(cfg, addr); err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	watchStopFile(ctx, cancel)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
 	if err := initDB(); err != nil {
-		log.Fatalf("Не поднялась база %s: %v", dbFile, err)
+		return err
 	}
 	defer db.Close()
-	resetStuckStatuses()
-	// API_CORS_ORIGINS — с каких адресов браузеру можно ходить в API (Flutter Web), через запятую
-	// App — действия над письмами; им пользуются и Telegram-бот, и HTTP API
-	mailer, err := newReplySender(cfg)
-	if err != nil {
-		log.Fatalf("❌ Отправка почты не настроена: %v", err)
+	// Binding an existing data directory must be an explicit operator decision.
+	if !confirmedOwner(ctx) {
+		return errors.New("OWNER_LOGIN does not match an existing user; service will not assign existing data")
 	}
-	// Лента событий для приложения: новые письма и результаты фоновой работы
-	events := NewEventHub(200)
-	app := &App{
-		AgentURL: getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
-		AgentKey: os.Getenv("AGENT_API_KEY"),
-		Mailer:   mailer,
-		Events:   events,
+	if err := recoverScopedMail(ctx, db, ownerLogin); err != nil {
+		return err
 	}
-	if app.AgentKey == "" {
-		log.Println("⚠️ Нет AGENT_API_KEY в .env — агент откажется писать черновики. Ключ тот же, что в agent/.env")
-	}
+	cleanupSessions()
 
-	// Календарь необязателен: нет ключа — «В календарь» ответит, что он не настроен
-	if key := os.Getenv("CALENDAR_API_KEY"); key != "" {
-		app.Calendar = &CalendarClient{URL: getenvDefault("CALENDAR_URL", "http://127.0.0.1:8095/mcp"), APIKey: key}
-	}
+	state := &integrationState{states: map[string]string{"imap": "blocked", "smtp": "blocked", "gmail": "blocked", "telegram": "blocked"}}
+	app := &App{AgentURL: getenvDefault("AGENT_URL", "http://127.0.0.1:8090"), AgentKey: os.Getenv("AGENT_API_KEY")}
+	// Legacy transports operate on global UID state or credentials. No runtime flag can start them.
 
-	// Результаты фоновой работы — и в ленту приложения, и в Telegram (если он настроен).
-	// Бот подключаем до старта API: результаты действий из приложения тоже приходят в Telegram
-	notify := multiNotifier{events}
-	if cfg.TgToken != "" && cfg.TgChatID != "" {
-		bot := &Bot{Token: cfg.TgToken, ChatID: cfg.TgChatID, App: app}
-		notify = append(notify, bot)
-		go bot.Run()
+	srv := &http.Server{Handler: operationalHandler(app, state, cfg), ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
+	log.Printf("Core listening on %s", addr)
+	select {
+	case err = <-serveErr:
+	case <-ctx.Done():
 	}
-	app.Notify = notify
-
-	// API_CORS_ORIGINS — с каких адресов браузеру можно ходить в API (Flutter Web), через запятую
-	go startAPI(getenvDefault("API_ADDR", "127.0.0.1:8080"), strings.Split(os.Getenv("API_CORS_ORIGINS"), ","), app)
-
-	// Приёмная: что делать с новым письмом + защита от спама и бомбера (intake.go)
-	guard := NewGuard(loadGuardConfig())
-	guard.Known = isKnownSender
-	intake := &Intake{
-		Guard:  guard,
-		Events: events,
-		Analyze: func(from, subject, text string) (EmailDecision, error) {
-			return analyzeEmail(cfg.OllamaURL, cfg.OllamaModel, from, subject, text)
-		},
-		Done: markUIDProcessed,
+	cancel()
+	stopServer(srv)
+	done := make(chan struct{})
+	go func() { app.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		return errors.New("background work did not drain within shutdown deadline")
 	}
-	if cfg.TgToken != "" && cfg.TgChatID != "" {
-		intake.Alert = func(uid uint32, from, subject string, d EmailDecision) {
-			if err := sendEmailAlert(cfg.TgToken, cfg.TgChatID, uid, buildTelegramAlert(from, subject, d)); err != nil {
-				log.Printf("⚠️ Не удалось отправить в Telegram: %v", err)
-			} else {
-				log.Println("📨 Уведомление отправлено в Telegram")
-			}
-		}
-		intake.Notice = func(text string) {
-			if err := sendTelegramMessage(cfg.TgToken, cfg.TgChatID, text); err != nil {
-				log.Printf("⚠️ Не удалось отправить в Telegram: %v", err)
-			}
-		}
-	} else {
-		log.Println("⚠️ Telegram не настроен. Добавь TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env")
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
 	}
-
-	maxPerCheck := getenvInt("MAX_PER_CHECK", 20)
-	log.Printf("🚀 Шлюз запущен, проверяю почту каждые %s (Ctrl+C — стоп)", cfg.Interval)
-
-	for {
-		more, err := checkMail(cfg, intake, maxPerCheck)
-		if err != nil {
-			log.Printf("⚠️ Проверка почты упала: %v", err)
-		}
-		if more {
-			// Писем больше, чем берём за раз: следующую пачку — почти сразу, а не через CHECK_INTERVAL
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		time.Sleep(cfg.Interval)
-	}
+	return err
 }
 
 // Сколько письма скачиваем: первые 512 КБ хватает на текст. Вложения на 25 МБ не тянем целиком
@@ -176,12 +173,13 @@ var fetchBodyItem = imap.FetchItem(fmt.Sprintf("BODY.PEEK[]<0.%d>", fetchBodyLim
 
 // checkMail забирает новые письма (не больше maxPerCheck за раз) и отдаёт их в приёмную.
 // more = true — в ящике остались ещё необработанные.
-func checkMail(cfg Config, intake *Intake, maxPerCheck int) (more bool, err error) {
-	c, err := client.DialTLS(cfg.Addr, nil)
+func checkMail(ctx context.Context, cfg Config, intake *Intake, maxPerCheck int) (more bool, err error) {
+	c, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 10 * time.Second}, cfg.Addr, nil)
 	if err != nil {
 		return false, fmt.Errorf("подключение к %s: %w", cfg.Addr, err)
 	}
 	defer c.Logout()
+	c.Timeout = 20 * time.Second
 
 	if err := c.Login(cfg.Email, cfg.Password); err != nil {
 		return false, fmt.Errorf("авторизация (проверь .env): %w", err)
@@ -246,6 +244,9 @@ func checkMail(cfg Config, intake *Intake, maxPerCheck int) (more bool, err erro
 	}
 
 	for _, msg := range msgs {
+		if ctx.Err() != nil {
+			return more, ctx.Err()
+		}
 		if m, ok := toIncoming(msg); ok {
 			intake.Handle(m)
 		}
@@ -312,7 +313,6 @@ func truncate(s string, maxRunes int) string {
 	}
 	return string(runes[:maxRunes]) + "\n[обрезано]"
 }
-
 
 func decodeBody(r io.Reader, transferEncoding string) ([]byte, error) {
 	enc := strings.ToLower(strings.TrimSpace(transferEncoding))

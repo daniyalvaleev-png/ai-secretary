@@ -90,15 +90,18 @@ class DraftState(TypedDict):
     extracted: Extracted | None  # встреча из письма, как её поняла модель
     meeting: Meeting | None  # что положить в календарь по кнопке
     calendar_note: str  # факты из календаря для черновика
+    use_calendar: bool
 
 
 def extract_meeting_node(state: DraftState) -> dict:
+    if not state["use_calendar"]:
+        return {"extracted": None}
     ex = extract_meeting(state["sender"], state["subject"], state["body"], date.fromisoformat(state["today"]))
     return {"extracted": ex}
 
 
 def check_calendar_node(state: DraftState) -> dict:
-    if not state["extracted"]:
+    if not state["use_calendar"] or not state["extracted"]:
         return {"calendar_note": "", "meeting": None}
     note, meeting = check_calendar(state["extracted"])
     return {"calendar_note": note, "meeting": meeting}
@@ -184,7 +187,7 @@ builder.add_conditional_edges("check_draft", route_after_check, ["write_draft", 
 draft_graph = builder.compile()
 
 
-def make_draft(sender: str, subject: str, body: str, today: date | None = None) -> DraftState:
+def make_draft(sender: str, subject: str, body: str, today: date | None = None, *, use_calendar: bool = True) -> DraftState:
     return draft_graph.invoke(
         {
             "sender": sender,
@@ -197,5 +200,6 @@ def make_draft(sender: str, subject: str, body: str, today: date | None = None) 
             "extracted": None,
             "meeting": None,
             "calendar_note": "",
+            "use_calendar": use_calendar,
         }
     )

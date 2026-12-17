@@ -1,12 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -47,93 +45,11 @@ const emailColumns = `uid, from_addr, subject, body, received_at, urgency, requi
 var db *sql.DB
 
 func initDB() error {
-	var err error
-
-	// busy_timeout — подождать 5 сек, если база занята, вместо мгновенной ошибки "database is locked"
-	db, err = sql.Open("sqlite", dbFile+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	database, err := openGatewayDatabase(context.Background(), dbFile, false)
 	if err != nil {
 		return err
 	}
-
-	// SQLite пишет в один поток — одно соединение, и никаких гонок между почтой и ботом
-	db.SetMaxOpenConns(1)
-
-	schema := []string{
-		`CREATE TABLE IF NOT EXISTS emails (
-			uid                   INTEGER PRIMARY KEY,
-			from_addr             TEXT    NOT NULL,
-			subject               TEXT    NOT NULL,
-			body                  TEXT    NOT NULL,
-			received_at           DATETIME NOT NULL,
-			urgency               TEXT    NOT NULL,
-			requires_confirmation INTEGER NOT NULL,
-			suggested_action      TEXT    NOT NULL,
-			status                TEXT    NOT NULL DEFAULT 'pending'
-		)`,
-		`CREATE TABLE IF NOT EXISTS processed_uids (
-			uid INTEGER PRIMARY KEY
-		)`,
-	}
-
-	// Таблицы пользователей и сессий описаны в auth.go — рядом с кодом, который с ними работает
-	for _, q := range append(schema, authSchema...) {
-		if _, err := db.Exec(q); err != nil {
-			return fmt.Errorf("создание таблиц: %w", err)
-		}
-	}
-
-	// Миграции для базы, созданной раньше: докидываем новые колонки.
-	// В SQLite нет "ADD COLUMN IF NOT EXISTS", поэтому просто глотаем ошибку "уже есть".
-	migrations := []string{
-		`ALTER TABLE emails ADD COLUMN draft TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN suspicious INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE emails ADD COLUMN suspicion_reason TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN meeting_title TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN meeting_start TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN meeting_end TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN calendar_note TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE emails ADD COLUMN calendar_event_id TEXT NOT NULL DEFAULT ''`,
-	}
-	for _, q := range migrations {
-		if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return fmt.Errorf("миграция %q: %w", q, err)
-		}
-	}
-
-	return migrateFromJSON()
-}
-
-// migrateFromJSON один раз переносит старые emails.json и processed_uids.json в базу,
-// а сами файлы переименовывает в *.migrated, чтобы не импортировать их повторно
-func migrateFromJSON() error {
-	if data, err := os.ReadFile("emails.json"); err == nil {
-		var old map[uint32]StoredEmail
-		if err := json.Unmarshal(data, &old); err != nil {
-			return fmt.Errorf("emails.json битый: %w", err)
-		}
-		for _, e := range old {
-			saveEmail(e)
-		}
-		if err := os.Rename("emails.json", "emails.json.migrated"); err != nil {
-			return err
-		}
-		log.Printf("📦 Перенёс в SQLite писем: %d", len(old))
-	}
-
-	if data, err := os.ReadFile("processed_uids.json"); err == nil {
-		var old map[uint32]bool
-		if err := json.Unmarshal(data, &old); err != nil {
-			return fmt.Errorf("processed_uids.json битый: %w", err)
-		}
-		for uid := range old {
-			markUIDProcessed(uid)
-		}
-		if err := os.Rename("processed_uids.json", "processed_uids.json.migrated"); err != nil {
-			return err
-		}
-		log.Printf("📦 Перенёс в SQLite обработанных UID: %d", len(old))
-	}
-
+	db = database
 	return nil
 }
 

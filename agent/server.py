@@ -13,10 +13,11 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-load_dotenv()  # CALENDAR_URL, CALENDAR_API_KEY и AGENT_API_KEY из agent/.env — до импорта графа
+if os.getenv("SECRETARY_MANAGED") != "1":
+    load_dotenv()  # CALENDAR_URL, CALENDAR_API_KEY и AGENT_API_KEY из agent/.env — до импорта графа
 
 AGENT_API_KEY = os.getenv("AGENT_API_KEY", "").strip()
-if not AGENT_API_KEY:
+if not AGENT_API_KEY or AGENT_API_KEY.startswith("replace-"):
     raise SystemExit("❌ Задай AGENT_API_KEY в agent/.env (тот же, что в go-gateway/.env) — без ключа агента не запускаю")
 
 from graph import make_draft  # noqa: E402
@@ -30,9 +31,9 @@ app = FastAPI(title="AI Secretary Agent", docs_url=None, redoc_url=None, openapi
 
 def require_key(authorization: str = Header(default="")) -> None:
     """Пускает только запросы с заголовком Authorization: Bearer <AGENT_API_KEY>"""
-    given = authorization.removeprefix("Bearer ").strip()
+    scheme, _, given = authorization.partition(" ")
     # compare_digest сравнивает за одинаковое время — по скорости ответа ключ не подобрать
-    if not secrets.compare_digest(given.encode(), AGENT_API_KEY.encode()):
+    if scheme != "Bearer" or not secrets.compare_digest(given.strip().encode(), AGENT_API_KEY.encode()):
         raise HTTPException(status_code=401, detail="нужен заголовок Authorization: Bearer <AGENT_API_KEY>")
 
 
@@ -59,17 +60,19 @@ class DraftResponse(BaseModel):
     calendar_note: str = ""  # что агент узнал из календаря
 
 
+@app.get("/livez")
+@app.get("/readyz")
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
 # Обычный def, не async: FastAPI сам вынесет долгий вызов Ollama в отдельный поток
-@app.post("/draft", response_model=DraftResponse, dependencies=[Depends(require_key)])
+@app.post("/draft/scoped", response_model=DraftResponse, dependencies=[Depends(require_key)])
 def draft(req: DraftRequest):
     log.info("✍️ Пишу черновик для UID %d", req.uid)
 
-    result = make_draft(req.sender, req.subject, req.body)
+    result = make_draft(req.sender, req.subject, req.body, use_calendar=False)
 
     log.info("✅ UID %d: попыток %d, проблемы: %s", req.uid, result["attempts"], result["problems"] or "нет")
     if result["calendar_note"]:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +47,10 @@ func buildTelegramAlert(from, subject string, d EmailDecision) string {
 
 // tgCall — один вызов Telegram Bot API. Если out != nil, туда кладётся поле result.
 func tgCall(token, method string, payload any, out any) error {
+	return tgCallContext(context.Background(), token, method, payload, out)
+}
+
+func tgCallContext(ctx context.Context, token, method string, payload any, out any) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("не задан TELEGRAM_BOT_TOKEN")
 	}
@@ -57,7 +62,12 @@ func tgCall(token, method string, payload any, out any) error {
 
 	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/%s", token, method)
 
-	resp, err := tgHTTP.Post(apiURL, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("invalid Telegram request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := tgHTTP.Do(req)
 	if err != nil {
 		// Go кладёт URL с токеном в текст ошибки — вырезаем, чтобы не светить в логах
 		return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), token, "***"))
@@ -186,7 +196,8 @@ type tgCallback struct {
 		MessageID int64  `json:"message_id"`
 		Text      string `json:"text"`
 		Chat      struct {
-			ID int64 `json:"id"`
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
 		} `json:"chat"`
 	} `json:"message"`
 }
@@ -194,7 +205,8 @@ type tgCallback struct {
 type tgMessage struct {
 	Text string `json:"text"`
 	Chat struct {
-		ID int64 `json:"id"`
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
 	} `json:"chat"`
 }
 
@@ -212,28 +224,35 @@ type Bot struct {
 	Token  string
 	ChatID string
 	App    *App
+	health *integrationState
 }
 
 // Run крутится в отдельной горутине и ловит нажатия кнопок и команды (long polling)
-func (b *Bot) Run() {
+func (b *Bot) Run(ctx context.Context) {
 	log.Println("🤖 Telegram-бот слушает кнопки")
-	b.setCommands()
+	b.setCommands(ctx)
 
 	var offset int64
-	for {
+	for ctx.Err() == nil {
 		var updates []tgUpdate
-		err := tgCall(b.Token, "getUpdates", map[string]any{
+		err := tgCallContext(ctx, b.Token, "getUpdates", map[string]any{
 			"offset":          offset,
 			"timeout":         20,
 			"allowed_updates": []string{"callback_query", "message"},
 		}, &updates)
+		b.health.set("telegram", operationStatus(err))
 		if err != nil {
-			log.Printf("⚠️ getUpdates: %v", err)
-			time.Sleep(5 * time.Second)
+			if !waitPeriod(ctx, 5*time.Second) {
+				return
+			}
+			log.Print("Telegram polling failed")
 			continue
 		}
 
 		for _, u := range updates {
+			if ctx.Err() != nil {
+				return
+			}
 			// offset = последний update_id + 1, иначе Telegram будет слать те же нажатия снова
 			offset = u.UpdateID + 1
 			if u.CallbackQuery != nil {
@@ -286,7 +305,7 @@ func (b *Bot) handleCallback(cb *tgCallback) {
 	}
 
 	// Кнопки жмёт только твой чат, чужим — болт
-	if strconv.FormatInt(cb.Message.Chat.ID, 10) != b.ChatID {
+	if cb.Message.Chat.Type != "private" || cb.Message.Chat.ID <= 0 || strconv.FormatInt(cb.Message.Chat.ID, 10) != b.ChatID {
 		b.answer(cb.ID, "Нет доступа")
 		return
 	}
@@ -401,8 +420,8 @@ func (b *Bot) CalendarFailed(e StoredEmail, err error) {
 // --- Команды ---
 
 // setCommands — команды появятся в меню бота (кнопка «/» слева от поля ввода)
-func (b *Bot) setCommands() {
-	if err := tgCall(b.Token, "setMyCommands", map[string]any{
+func (b *Bot) setCommands(ctx context.Context) {
+	if err := tgCallContext(ctx, b.Token, "setMyCommands", map[string]any{
 		"commands": []map[string]string{
 			{"command": "pending", "description": "Письма, которые ждут решения"},
 		},
@@ -413,7 +432,7 @@ func (b *Bot) setCommands() {
 
 func (b *Bot) handleCommand(m *tgMessage) {
 	// Команды принимаем только из своего чата, остальных молча игнорим
-	if strconv.FormatInt(m.Chat.ID, 10) != b.ChatID {
+	if m.Chat.Type != "private" || m.Chat.ID <= 0 || strconv.FormatInt(m.Chat.ID, 10) != b.ChatID {
 		return
 	}
 
