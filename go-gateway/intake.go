@@ -42,16 +42,22 @@ func loadGuardConfig() GuardConfig {
 
 // Guard считает письма за последний час и решает, спам ли очередное.
 // Счётчики живут в памяти: после перезапуска шлюза бомбер снова упрётся в пороги за пару минут.
+type guardSourceKey struct {
+	folder string
+	epoch  uint32
+	uid    uint32
+}
+
 type Guard struct {
 	cfg   GuardConfig
 	now   func() time.Time       // в тестах — подменные часы
 	Known func(addr string) bool // знакомый отправитель: ему уже отвечали. nil — знакомых нет
 
 	mu          sync.Mutex
-	all         []time.Time            // когда приходили письма (за последний час)
-	bySender    map[string][]time.Time // то же по каждому адресу
-	seen        map[uint32]time.Time   // какие UID уже посчитаны — повторная попытка не считается заново
-	muted       int                    // сколько приглушено с прошлой сводки
+	all         []time.Time                  // когда приходили письма (за последний час)
+	bySender    map[string][]time.Time       // то же по каждому адресу
+	seen        map[guardSourceKey]time.Time // какие UID уже посчитаны — повторная попытка не считается заново
+	muted       int                          // сколько приглушено с прошлой сводки
 	lastSummary time.Time
 }
 
@@ -60,7 +66,7 @@ func NewGuard(cfg GuardConfig) *Guard {
 		cfg:      cfg,
 		now:      time.Now,
 		bySender: map[string][]time.Time{},
-		seen:     map[uint32]time.Time{},
+		seen:     map[guardSourceKey]time.Time{},
 	}
 }
 
@@ -72,6 +78,10 @@ type Verdict struct {
 
 // Check учитывает письмо и решает, спам ли оно. Вызывать на каждое новое письмо до модели.
 func (g *Guard) Check(uid uint32, from string, h mail.Header) Verdict {
+	return g.checkSource(guardSourceKey{uid: uid}, from, h)
+}
+
+func (g *Guard) checkSource(source guardSourceKey, from string, h mail.Header) Verdict {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -87,8 +97,8 @@ func (g *Guard) Check(uid uint32, from string, h mail.Header) Verdict {
 		}
 	}
 	// Анализ упал и письмо пришло на повторную обработку — второй раз не считаем
-	if _, ok := g.seen[uid]; !ok {
-		g.seen[uid] = now
+	if _, ok := g.seen[source]; !ok {
+		g.seen[source] = now
 		g.all = append(g.all, now)
 		g.bySender[addr] = append(g.bySender[addr], now)
 	}

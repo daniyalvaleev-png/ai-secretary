@@ -62,8 +62,10 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   /// Показать свежую версию письма и решить, нужно ли дальше её перечитывать
-  void _apply(Email e) {
-    if (!mounted) return;
+  void _apply(Email e, {bool replaceDraft = false}) {
+    if (!mounted || (_email != null && e.revision < _email!.revision)) return;
+    final preserveDraft =
+        !replaceDraft && _draftEdited && e.status == 'draft_ready';
     final before = _email?.status;
     final draftChanged = e.draft != _email?.draft;
 
@@ -84,7 +86,7 @@ class _EmailScreenState extends State<EmailScreen> {
       _error = null;
     });
     // Правки пользователя не затираем, пока черновик не сменился на сервере
-    if (draftChanged) _draft.text = e.draft;
+    if (replaceDraft || (draftChanged && !preserveDraft)) _draft.text = e.draft;
 
     _poll?.cancel();
     if (e.busy) {
@@ -103,8 +105,10 @@ class _EmailScreenState extends State<EmailScreen> {
     try {
       _apply(await call());
     } on ApiException catch (e) {
-      _toast(e.message);
-      _load(); // 409 — значит, письмо уже в другом статусе: покажем актуальный
+      if (mounted) {
+        _toast(e.message);
+        _load();
+      } // 409 — значит, письмо уже в другом статусе: покажем актуальный
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -143,8 +147,12 @@ class _EmailScreenState extends State<EmailScreen> {
     try {
       if (_draftEdited) {
         // Сначала сохраняем правки — сервер пересчитает ревизию и токен предпросмотра
-        final saved = await widget.api.editDraft(e.uid, _draft.text);
-        _apply(saved);
+        final saved = await widget.api.editDraft(
+          e.uid,
+          _draft.text,
+          expectedRevision: e.revision,
+        );
+        _apply(saved, replaceDraft: true);
       }
       preview = await widget.api.preview(e.uid);
     } on ApiException catch (err) {

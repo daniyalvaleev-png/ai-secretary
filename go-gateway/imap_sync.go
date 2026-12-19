@@ -56,9 +56,9 @@ type MailSyncService struct {
 	guardCfg GuardConfig
 	now      func() time.Time
 
-	mu     sync.Mutex
-	guards map[accountGuardKey]*Guard
-	active map[accountGuardKey]bool
+	mu         sync.Mutex
+	guards     map[accountGuardKey]*Guard
+	operations accountOperationSet
 }
 
 func newMailSyncService(database *sql.DB, secrets *secretBox, fetcher MailboxFetcher, analyzer MailAnalyzer) *MailSyncService {
@@ -70,7 +70,6 @@ func newMailSyncService(database *sql.DB, secrets *secretBox, fetcher MailboxFet
 		guardCfg: loadGuardConfig(),
 		now:      time.Now,
 		guards:   map[accountGuardKey]*Guard{},
-		active:   map[accountGuardKey]bool{},
 	}
 }
 
@@ -84,31 +83,22 @@ func (s *MailSyncService) guardFor(ownerID, accountID int64) *Guard {
 	g := NewGuard(s.guardCfg)
 	g.now = s.now
 	g.Known = func(addr string) bool {
-		var exists int
-		err := s.db.QueryRow(`SELECT 1 FROM messages
-			WHERE owner_id=? AND account_id=? AND deleted_at IS NULL AND status='sent'
-			  AND lower(from_addr) LIKE '%' || ? || '%' LIMIT 1`, ownerID, accountID, strings.ToLower(addr)).Scan(&exists)
-		return err == nil
+		rows, err := s.db.Query(`SELECT DISTINCT from_addr FROM messages
+			WHERE owner_id=? AND account_id=? AND deleted_at IS NULL AND status='sent'`, ownerID, accountID)
+		if err != nil {
+			return false
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var from string
+			if rows.Scan(&from) == nil && strings.EqualFold(normalizeAddr(from), addr) {
+				return true
+			}
+		}
+		return false
 	}
 	s.guards[key] = g
 	return g
-}
-
-func (s *MailSyncService) tryLockAccount(ownerID, accountID int64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key := accountGuardKey{ownerID: ownerID, accountID: accountID}
-	if s.active[key] {
-		return false
-	}
-	s.active[key] = true
-	return true
-}
-
-func (s *MailSyncService) unlockAccount(ownerID, accountID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.active, accountGuardKey{ownerID: ownerID, accountID: accountID})
 }
 
 // SyncAllEnabled syncs every enabled, non-archived account of ownerID independently.
@@ -136,10 +126,11 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	if s.fetcher == nil {
 		return ErrNotConfigured{"IMAP-транспорт синхронизации"}
 	}
-	if !s.tryLockAccount(ownerID, accountID) {
-		return nil
+	ctx, release, err := s.operations.acquire(ctx, accountGuardKey{ownerID, accountID}, true, false)
+	if err != nil {
+		return err
 	}
-	defer s.unlockAccount(ownerID, accountID)
+	defer release()
 
 	store := mailStore{db: s.db, ownerID: ownerID}
 	account, err := store.account(ctx, accountID)
@@ -169,6 +160,14 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	if err = s.markSyncing(ctx, ownerID, accountID, account.Folder, nowUnix); err != nil {
 		return err
 	}
+	defer func() {
+		if ctx.Err() != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = s.db.ExecContext(cleanup, `UPDATE mail_account_sync_state SET status='idle'
+				WHERE owner_id=? AND account_id=? AND folder=? AND status='syncing'`, ownerID, accountID, account.Folder)
+		}
+	}()
 
 	isKnown := func(uidvalidity, uid uint32) (bool, error) {
 		if uidvalidity == 0 || uid == 0 {
@@ -185,10 +184,11 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	}
 
 	mbox, batch, _, err := s.fetcher.FetchBatch(ctx, account, password, isKnown)
-	if err != nil {
+	if err != nil && len(batch) == 0 {
 		s.recordSyncError(ctx, ownerID, accountID, account.Folder, err)
 		return err
 	}
+	fetchErr := err
 	if mbox.UIDValidity == 0 {
 		err = errors.New("mailbox returned zero UIDVALIDITY")
 		s.recordSyncError(ctx, ownerID, accountID, account.Folder, err)
@@ -196,10 +196,10 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	}
 
 	folder := account.Folder
-	if mbox.Folder != "" {
-		if normalized, nerr := normalizeFolder(mbox.Folder); nerr == nil {
-			folder = normalized
-		}
+	if mbox.Folder != "" && mbox.Folder != folder {
+		err = errors.New("mailbox folder mismatch")
+		s.recordSyncError(ctx, ownerID, accountID, folder, err)
+		return err
 	}
 
 	// Ensure epoch exists even if batch is empty, and track highest UID observed in this epoch.
@@ -212,16 +212,19 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 
 	guard := s.guardFor(ownerID, accountID)
 	var maxUID uint32
+	incomplete := fetchErr
 	for _, msg := range batch {
 		if ctx.Err() != nil {
-			break
+			return ctx.Err()
 		}
 		if msg.UID == 0 || msg.BodyErr {
 			// Incomplete read: do NOT insert into mail_receipts so next sync can retry.
+			incomplete = errors.New("incomplete IMAP message")
 			continue
 		}
 		if err = s.persistFetchedMessage(ctx, ownerID, accountID, folder, mbox.UIDValidity, msg, guard); err != nil {
 			log.Printf("sync persist failed for account %d", accountID)
+			incomplete = err
 			continue
 		}
 		if msg.UID > maxUID {
@@ -235,6 +238,10 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 		s.analyzePendingMessages(ctx, ownerID, accountID, account.MaxPerSync)
 	}
 
+	if incomplete != nil {
+		s.recordSyncError(ctx, ownerID, accountID, folder, incomplete)
+		return incomplete
+	}
 	return s.recordSyncSuccess(ctx, ownerID, accountID, folder, mbox.UIDValidity, maxUID)
 }
 
@@ -260,6 +267,8 @@ func (s *MailSyncService) persistFetchedMessage(
 		receivedAt = s.now().UTC()
 	}
 
+	// Guard.Known can query SQLite: run it before acquiring the sole connection.
+	verdict := guard.checkSource(guardSourceKey{folder: folder, epoch: uidvalidity, uid: msg.UID}, msg.From, header)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -288,7 +297,7 @@ func (s *MailSyncService) persistFetchedMessage(
 	suspicious := 0
 	suspicionReason := ""
 
-	if v := guard.Check(msg.UID, msg.From, header); v.Spam {
+	if v := verdict; v.Spam {
 		status = "spam"
 		analysisStatus = "skipped"
 		urgency = "низкая"
@@ -324,7 +333,7 @@ func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, a
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, from_addr, subject, body FROM messages
+	rows, err := s.db.QueryContext(ctx, `SELECT id, revision, from_addr, subject, body FROM messages
 		WHERE owner_id=? AND account_id=? AND deleted_at IS NULL
 		  AND analysis_status IN ('pending','failed') AND status='pending'
 		ORDER BY id ASC LIMIT ?`, ownerID, accountID, limit)
@@ -332,15 +341,16 @@ func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, a
 		return
 	}
 	type pendingItem struct {
-		id      int64
-		from    string
-		subject string
-		body    string
+		id       int64
+		revision int64
+		from     string
+		subject  string
+		body     string
 	}
 	var items []pendingItem
 	for rows.Next() {
 		var item pendingItem
-		if err := rows.Scan(&item.id, &item.from, &item.subject, &item.body); err == nil {
+		if err := rows.Scan(&item.id, &item.revision, &item.from, &item.subject, &item.body); err == nil {
 			items = append(items, item)
 		}
 	}
@@ -356,7 +366,7 @@ func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, a
 			_, _ = s.db.ExecContext(ctx, `UPDATE messages
 				SET analysis_status='failed', analysis_error='ai_unavailable'
 				WHERE owner_id=? AND account_id=? AND id=? AND deleted_at IS NULL
-				  AND analysis_status IN ('pending','failed')`, ownerID, accountID, item.id)
+				  AND status='pending' AND revision=? AND analysis_status IN ('pending','failed')`, ownerID, accountID, item.id, item.revision)
 			continue
 		}
 		if decision.Suspicious {
@@ -367,10 +377,10 @@ func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, a
 			SET urgency=?, requires_confirmation=?, suggested_action=?,
 			    suspicious=?, suspicion_reason=?, analysis_status='done', analysis_error=''
 			WHERE owner_id=? AND account_id=? AND id=? AND deleted_at IS NULL
-			  AND analysis_status IN ('pending','failed')`,
+			  AND status='pending' AND revision=? AND analysis_status IN ('pending','failed')`,
 			decision.Urgency, boolToInt(decision.RequiresConfirmation), decision.SuggestedAction,
 			boolToInt(decision.Suspicious), decision.SuspicionReason,
-			ownerID, accountID, item.id)
+			ownerID, accountID, item.id, item.revision)
 	}
 }
 
@@ -548,6 +558,7 @@ func (f realIMAPFetcher) FetchBatch(
 		if len(msg.Envelope.From) > 0 {
 			fm.From = msg.Envelope.From[0].Address()
 		}
+		fm.BodyErr = true
 		for _, lit := range msg.Body {
 			if lit == nil {
 				continue
@@ -558,12 +569,16 @@ func (f realIMAPFetcher) FetchBatch(
 				break
 			}
 			fm.Raw = raw
+			fm.BodyErr = false
 			break
 		}
 		result = append(result, fm)
 	}
 	if err = <-done; err != nil {
 		return meta, nil, more, err
+	}
+	if len(result) != len(fresh) {
+		return meta, result, more, errors.New("IMAP returned an incomplete batch")
 	}
 	return meta, result, more, nil
 }
@@ -631,4 +646,3 @@ func accountDueForSync(account mailAccount, now time.Time) bool {
 	}
 	return now.Sub(lastAttempt) >= interval
 }
-

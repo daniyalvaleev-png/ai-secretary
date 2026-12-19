@@ -144,16 +144,17 @@ func run() error {
 		return err
 	}
 	app := &App{
-		AgentURL: getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
-		AgentKey: os.Getenv("AGENT_API_KEY"),
-		Secrets:  secrets,
+		RuntimeContext: ctx,
+		AgentURL:       getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
+		AgentKey:       os.Getenv("AGENT_API_KEY"),
+		Secrets:        secrets,
 	}
 	// Legacy transports operate on global UID state or credentials. No runtime flag can start them.
 	// Scoped multi-account external transports remain off by default until explicitly opted in.
 	if os.Getenv("MAIL_SYNC_ENABLED") == "1" {
 		dialer := newSafeMailDialer(10 * time.Second)
-		analyzer := func(_ context.Context, from, subject, body string) (EmailDecision, error) {
-			return analyzeEmail(cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
+		analyzer := func(ctx context.Context, from, subject, body string) (EmailDecision, error) {
+			return analyzeEmailContext(ctx, cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
 		}
 		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, analyzer)
 		app.ConnectionTester = newRealConnectionTester()

@@ -130,8 +130,16 @@ class ApiClient {
   Future<Email> action(int uid, String action) async =>
       Email.fromJson(await _send('POST', '/api/emails/$uid/$action'));
 
-  Future<Email> editDraft(int uid, String draft) async => Email.fromJson(
-    await _send('POST', '/api/emails/$uid/draft', body: {'draft': draft}),
+  Future<Email> editDraft(
+    int uid,
+    String draft, {
+    int? expectedRevision,
+  }) async => Email.fromJson(
+    await _send(
+      'POST',
+      '/api/emails/$uid/draft',
+      body: {'draft': draft, 'expected_revision': ?expectedRevision},
+    ),
   );
 
   /// Получить подписанный сервером предпросмотр отправки с preview_token

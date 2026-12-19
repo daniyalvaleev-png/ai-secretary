@@ -34,12 +34,15 @@ type mailPreview struct {
 	To        string `json:"to"`
 	Subject   string `json:"subject"`
 	Draft     string `json:"draft"`
+	ExpiresAt int64  `json:"expires_at"`
 	Token     string `json:"preview_token,omitempty"`
 }
 
 func newMailAPI(app *App) *mailAPI {
 	api := &mailAPI{app: app}
-	rand.Read(api.previewKey[:])
+	if _, err := rand.Read(api.previewKey[:]); err != nil {
+		panic("cannot initialize preview signing key")
+	}
 	return api
 }
 
@@ -185,9 +188,14 @@ func decodeMailInput(w http.ResponseWriter, r *http.Request, target any) bool {
 
 func editMessageDraft(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
 	var input struct {
-		Draft string `json:"draft"`
+		Draft            string `json:"draft"`
+		ExpectedRevision *int64 `json:"expected_revision"`
 	}
 	if !decodeMailInput(w, r, &input) {
+		return
+	}
+	if input.ExpectedRevision != nil && *input.ExpectedRevision != message.Revision {
+		writeActionError(w, errStalePreview)
 		return
 	}
 	draft := strings.TrimSpace(input.Draft)
@@ -231,7 +239,7 @@ func (api *mailAPI) draft(from ...string) messageAction {
 	}
 }
 
-func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessage) (mailAccount, mailPreview, error) {
+func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessage, expiresAt int64) (mailAccount, mailPreview, error) {
 	if m.Status != "draft_ready" {
 		return mailAccount{}, mailPreview{}, ErrWrongStatus{m.Status}
 	}
@@ -254,7 +262,7 @@ func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessa
 		subject = "Re: " + subject
 	}
 	preview := mailPreview{MessageID: m.ID, AccountID: m.AccountID, Revision: m.Revision,
-		From: account.Sender, To: recipient.Address, Subject: subject, Draft: m.Draft}
+		From: account.Sender, To: recipient.Address, Subject: subject, Draft: m.Draft, ExpiresAt: expiresAt}
 	payload, err := json.Marshal(preview)
 	if err != nil {
 		return account, mailPreview{}, err
@@ -262,13 +270,14 @@ func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessa
 	mac := hmac.New(sha256.New, api.previewKey[:])
 	mac.Write([]byte(hashToken(bearerToken(r))))
 	mac.Write([]byte(strconv.FormatInt(store.ownerID, 10)))
+	mac.Write([]byte(fmt.Sprintf(":%d:", account.ConfigRevision)))
 	mac.Write(payload)
-	preview.Token = hex.EncodeToString(mac.Sum(nil))
+	preview.Token = strconv.FormatInt(expiresAt, 10) + ":" + hex.EncodeToString(mac.Sum(nil))
 	return account, preview, nil
 }
 
 func (api *mailAPI) preview(w http.ResponseWriter, r *http.Request, store mailStore, m scopedMessage) {
-	_, preview, err := api.buildPreview(r, store, m)
+	_, preview, err := api.buildPreview(r, store, m, time.Now().Add(5*time.Minute).Unix())
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -288,7 +297,29 @@ func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore
 	if !decodeMailInput(w, r, &input) {
 		return
 	}
-	account, preview, err := api.buildPreview(r, store, m)
+	expires, _, ok := strings.Cut(input.PreviewToken, ":")
+	expiry, parseErr := strconv.ParseInt(expires, 10, 64)
+	if !ok || parseErr != nil || expiry <= time.Now().Unix() {
+		writeActionError(w, errStalePreview)
+		return
+	}
+	_, release, err := api.app.accountOperations().acquire(r.Context(), accountGuardKey{store.ownerID, m.AccountID}, false, false)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+	token := bearerToken(r)
+	if u, valid := userBySession(token); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
+	account, preview, err := api.buildPreview(r, store, m, expiry)
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -307,13 +338,24 @@ func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore
 		return
 	}
 	preview.Token = ""
+	handedOff = true
 	api.app.background(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := api.app.SendOwnedMail(ctx, account, preview)
-		cancel()
-		outcome := "sent"
-		if err != nil {
-			outcome = "send_unknown"
+		defer release()
+		parent := api.app.RuntimeContext
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		defer cancel()
+		ctx, stopSession := sessionOperationContext(ctx, token, store.ownerID)
+		defer stopSession()
+		outcome := "draft_ready"
+		if ctx.Err() == nil {
+			err := api.app.SendOwnedMail(ctx, account, preview)
+			outcome = "sent"
+			if err != nil {
+				outcome = "send_unknown"
+			}
 		} // an external side effect may already have occurred
 		done, release := context.WithTimeout(context.Background(), 5*time.Second)
 		defer release()

@@ -44,6 +44,7 @@ type mailAccount struct {
 	Folder              string           `json:"folder"`
 	SyncIntervalSeconds int              `json:"sync_interval_seconds"`
 	MaxPerSync          int              `json:"max_per_sync"`
+	ConfigRevision      int64            `json:"-"`
 	SecretRef           string           `json:"-"`
 	CreatedAt           string           `json:"created_at,omitempty"`
 	UpdatedAt           string           `json:"updated_at,omitempty"`
@@ -81,7 +82,7 @@ const mailAccountSelectSQL = `SELECT
  a.imap_host, a.imap_port, a.imap_username,
  a.smtp_host, a.smtp_port, a.smtp_username,
  a.folder, a.sync_interval_seconds, a.max_per_sync, a.secret_ref,
- a.created_at, a.updated_at,
+ a.created_at, a.updated_at, a.config_revision,
  EXISTS(SELECT 1 FROM account_secrets s WHERE s.owner_id=a.owner_id AND s.account_id=a.id AND s.kind='imap_password'),
  EXISTS(SELECT 1 FROM account_secrets s WHERE s.owner_id=a.owner_id AND s.account_id=a.id AND s.kind='smtp_password'),
  COALESCE(st.status, CASE WHEN a.enabled=1 AND a.archived_at IS NULL THEN 'idle' ELSE 'disabled' END),
@@ -165,7 +166,7 @@ func scanMailAccount(row interface{ Scan(...any) error }) (mailAccount, error) {
 		&account.IMAPHost, &account.IMAPPort, &account.IMAPUsername,
 		&account.SMTPHost, &account.SMTPPort, &account.SMTPUsername,
 		&account.Folder, &account.SyncIntervalSeconds, &account.MaxPerSync, &account.SecretRef,
-		&createdAt, &updatedAt,
+		&createdAt, &updatedAt, &account.ConfigRevision,
 		&hasIMAP, &hasSMTP,
 		&account.Sync.Status, &account.Sync.LastUIDValidity, &account.Sync.LastUID,
 		&lastAttempt, &lastSuccess, &account.Sync.LastErrorCode, &account.Sync.LastError,

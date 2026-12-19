@@ -85,7 +85,7 @@ func (b *secretBox) open(ownerID, accountID int64, kind string, keyVersion int, 
 	if b == nil || b.aead == nil {
 		return "", ErrNotConfigured{"ключ шифрования учётных данных (MAIL_CREDENTIALS_KEY)"}
 	}
-	if len(nonce) != b.aead.NonceSize() {
+	if keyVersion != b.keyVersion || len(nonce) != b.aead.NonceSize() {
 		return "", errors.New("повреждённый зашифрованный секрет")
 	}
 	aad := secretAAD(ownerID, accountID, kind, keyVersion)

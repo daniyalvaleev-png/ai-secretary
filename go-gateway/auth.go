@@ -195,10 +195,45 @@ func userBySession(token string) (User, bool) {
 	return u, true
 }
 
-func deleteSession(token string) {
-	if _, err := db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(token)); err != nil {
-		log.Printf("⚠️ Удаление сессии: %v", err)
+// Network operations need to stop on revocation even after the HTTP
+// middleware has admitted the request. The final external side effect can
+// already have occurred when cancellation is observed.
+func sessionOperationContext(parent context.Context, token string, ownerID int64) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	database := db
+	valid := func() bool {
+		var id int64
+		err := database.QueryRowContext(ctx, `SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?`,
+			hashToken(token), time.Now().Unix()).Scan(&id)
+		return err == nil && id == ownerID
 	}
+	if !valid() {
+		cancel()
+		return ctx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !valid() {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { cancel(); <-done }
+}
+
+func deleteSession(token string) error {
+	_, err := db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(token))
+	return err
 }
 
 func cleanupSessions() {
@@ -351,7 +386,11 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/logout — закрывает текущую сессию
 func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
-	deleteSession(bearerToken(r))
+	if err := deleteSession(bearerToken(r)); err != nil {
+		log.Print("session revocation failed")
+		writeError(w, http.StatusInternalServerError, "не удалось завершить сессию")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

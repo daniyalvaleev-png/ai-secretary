@@ -403,8 +403,19 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	store := requestStore(r)
 	ctx := r.Context()
+	store := requestStore(r)
+	_, release, lockErr := api.app.accountOperations().acquire(ctx, accountGuardKey{store.ownerID, id}, false, true)
+	if lockErr != nil {
+		writeActionError(w, lockErr)
+		return
+	}
+	defer release()
+	if u, valid := userBySession(bearerToken(r)); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
+
 	// Resolve under session owner before validating payload so foreign IDs always return 404.
 	current, err := store.account(ctx, id)
 	if err != nil {
@@ -531,6 +542,34 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 
 	wantsIMAPSecret := in.IMAPPassword != nil && *in.IMAPPassword != ""
 	wantsSMTPSecret := in.SMTPPassword != nil && *in.SMTPPassword != ""
+	if next.IMAPHost != "" && next.IMAPUsername == "" {
+		next.IMAPUsername = next.Sender
+	}
+	if next.SMTPHost != "" && next.SMTPUsername == "" {
+		next.SMTPUsername = next.Sender
+	}
+	imapChanged := current.IMAPHost != next.IMAPHost || current.IMAPPort != next.IMAPPort || current.IMAPUsername != next.IMAPUsername
+	smtpChanged := current.SMTPHost != next.SMTPHost || current.SMTPPort != next.SMTPPort || current.SMTPUsername != next.SMTPUsername
+	if imapChanged && current.HasIMAPPassword && !in.ClearIMAPPassword && !wantsIMAPSecret {
+		writeActionError(w, fmt.Errorf("%w: при смене IMAP-сервера или логина задайте новый пароль или удалите старый", errAccountConflict))
+		return
+	}
+	if smtpChanged && current.HasSMTPPassword && !in.ClearSMTPPassword && !wantsSMTPSecret {
+		writeActionError(w, fmt.Errorf("%w: при смене SMTP-сервера или логина задайте новый пароль или удалите старый", errAccountConflict))
+		return
+	}
+	if imapChanged && current.IMAPHost != "" {
+		var epochs int
+		if err = store.db.QueryRowContext(ctx, `SELECT count(*) FROM mailbox_epochs WHERE owner_id=? AND account_id=?`, store.ownerID, id).Scan(&epochs); err != nil {
+			writeActionError(w, err)
+			return
+		}
+		if epochs > 0 {
+			writeActionError(w, fmt.Errorf("%w: для другого IMAP-ящика создайте новый аккаунт", errAccountConflict))
+			return
+		}
+	}
+
 	if (wantsIMAPSecret || wantsSMTPSecret) && api.app.Secrets == nil {
 		writeActionError(w, ErrNotConfigured{"ключ шифрования учётных данных (MAIL_CREDENTIALS_KEY)"})
 		return
@@ -555,12 +594,12 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := tx.ExecContext(ctx, `UPDATE mail_accounts SET
-		display_name=?, sender_address=?, enabled=?, is_default=?,
+		display_name=?, sender_address=?, enabled=?, is_default=CASE WHEN ?=1 THEN ? ELSE is_default END,
 		imap_host=?, imap_port=?, imap_username=?,
 		smtp_host=?, smtp_port=?, smtp_username=?,
 		folder=?, sync_interval_seconds=?, max_per_sync=?, updated_at=unixepoch()
 		WHERE owner_id=? AND id=? AND archived_at IS NULL`,
-		next.DisplayName, next.Sender, boolToInt(next.Enabled), boolToInt(next.IsDefault),
+		next.DisplayName, next.Sender, boolToInt(next.Enabled), boolToInt(in.IsDefault != nil), boolToInt(next.IsDefault),
 		next.IMAPHost, next.IMAPPort, next.IMAPUsername,
 		next.SMTPHost, next.SMTPPort, next.SMTPUsername,
 		next.Folder, next.SyncIntervalSeconds, next.MaxPerSync,
@@ -621,7 +660,7 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 	if _, err = tx.ExecContext(ctx, `INSERT INTO mail_account_sync_state(owner_id,account_id,folder,status)
 		VALUES(?,?,?,?)
 		ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET
-			status=CASE WHEN ?=0 THEN 'disabled' WHEN status='disabled' THEN 'idle' ELSE status END`,
+			status=CASE WHEN ?=0 THEN 'disabled' WHEN status IN ('disabled','syncing') THEN 'idle' ELSE status END`,
 		store.ownerID, id, next.Folder, targetSyncStatus, boolToInt(next.Enabled)); err != nil {
 		writeActionError(w, err)
 		return
@@ -647,6 +686,17 @@ func (api *mailAPI) setAccountEnabled(enabled bool) http.HandlerFunc {
 		}
 		ctx := r.Context()
 		store := requestStore(r)
+		_, release, lockErr := api.app.accountOperations().acquire(ctx, accountGuardKey{store.ownerID, id}, false, true)
+		if lockErr != nil {
+			writeActionError(w, lockErr)
+			return
+		}
+		defer release()
+		if u, valid := userBySession(bearerToken(r)); !valid || u.ID != store.ownerID {
+			writeError(w, http.StatusUnauthorized, "сессия недействительна")
+			return
+		}
+
 		current, err := store.account(ctx, id)
 		if err != nil {
 			writeActionError(w, err)
@@ -674,7 +724,7 @@ func (api *mailAPI) setAccountEnabled(enabled bool) http.HandlerFunc {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO mail_account_sync_state(owner_id,account_id,folder,status)
 			VALUES(?,?,?,?)
 			ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET
-				status=CASE WHEN ?=0 THEN 'disabled' WHEN status='disabled' THEN 'idle' ELSE status END`,
+				status=CASE WHEN ?=0 THEN 'disabled' WHEN status IN ('disabled','syncing') THEN 'idle' ELSE status END`,
 			store.ownerID, id, current.Folder, nextStatus, boolToInt(enabled)); err != nil {
 			writeActionError(w, err)
 			return
@@ -719,9 +769,14 @@ func (api *mailAPI) setDefaultAccount(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, err)
 		return
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE mail_accounts SET is_default=1, updated_at=unixepoch()
-		WHERE owner_id=? AND id=? AND archived_at IS NULL`, store.ownerID, id); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE mail_accounts SET is_default=1, updated_at=unixepoch()
+		WHERE owner_id=? AND id=? AND archived_at IS NULL`, store.ownerID, id)
+	if err != nil {
 		writeActionError(w, err)
+		return
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		writeActionError(w, errAccountConflict)
 		return
 	}
 	if err = tx.Commit(); err != nil {
@@ -743,6 +798,17 @@ func (api *mailAPI) archiveAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	store := requestStore(r)
+	_, release, lockErr := api.app.accountOperations().acquire(ctx, accountGuardKey{store.ownerID, id}, false, true)
+	if lockErr != nil {
+		writeActionError(w, lockErr)
+		return
+	}
+	defer release()
+	if u, valid := userBySession(bearerToken(r)); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
+
 	current, err := store.account(ctx, id)
 	if err != nil {
 		writeActionError(w, err)
@@ -853,6 +919,17 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 	}
 	ctx := r.Context()
 	store := requestStore(r)
+	_, release, lockErr := api.app.accountOperations().acquire(ctx, accountGuardKey{store.ownerID, id}, false, false)
+	if lockErr != nil {
+		writeActionError(w, lockErr)
+		return
+	}
+	defer release()
+	if u, valid := userBySession(bearerToken(r)); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
+
 	account, err := store.account(ctx, id)
 	if err != nil {
 		writeActionError(w, err)
@@ -890,6 +967,12 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 		writeActionError(w, fmt.Errorf("%w: не указаны параметры IMAP или SMTP", errInvalidAccount))
 		return
 	}
+	ctx, cancelSession := sessionOperationContext(ctx, bearerToken(r), store.ownerID)
+	defer cancelSession()
+	if ctx.Err() != nil {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
 	creds, err := api.loadAccountCredentials(ctx, store.ownerID, account.ID)
 	if err != nil {
 		writeActionError(w, err)
@@ -917,9 +1000,7 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 	if account.SMTPHost != "" {
 		res.SMTP.Tested = true
 		smtpPass := creds.SMTPPassword
-		if smtpPass == "" && account.SMTPUsername == account.IMAPUsername {
-			smtpPass = creds.IMAPPassword
-		}
+
 		if smtpPass == "" {
 			res.SMTP.OK = false
 			res.SMTP.Code = "missing_credentials"
@@ -959,6 +1040,12 @@ func (api *mailAPI) triggerAccountSync(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, ErrNotConfigured{"синхронизация почтовых аккаунтов"})
 		return
 	}
+	ctx, cancelSession := sessionOperationContext(ctx, bearerToken(r), store.ownerID)
+	defer cancelSession()
+	if ctx.Err() != nil {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
 	if err = api.app.SyncService.SyncAccount(ctx, store.ownerID, account.ID); err != nil {
 		// SyncAccount already records safe error status in mail_account_sync_state.
 		updated, loadErr := store.account(ctx, id)
@@ -966,7 +1053,7 @@ func (api *mailAPI) triggerAccountSync(w http.ResponseWriter, r *http.Request) {
 			writeActionError(w, loadErr)
 			return
 		}
-		if errors.Is(err, errBlockedMailHost) || errors.Is(err, errInvalidMailHost) {
+		if errors.Is(err, errBlockedMailHost) || errors.Is(err, errInvalidMailHost) || errors.Is(err, errAccountConflict) {
 			writeActionError(w, err)
 			return
 		}

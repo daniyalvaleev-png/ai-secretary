@@ -115,7 +115,7 @@ func validateUserSettings(s *userSettings) error {
 		return fmt.Errorf("%w: некорректный код языка", errInvalidSettings)
 	}
 	s.Timezone = strings.TrimSpace(s.Timezone)
-	if s.Timezone == "" || len(s.Timezone) > 64 {
+	if s.Timezone == "" || s.Timezone == "Local" || len(s.Timezone) > 64 {
 		return fmt.Errorf("%w: некорректный часовой пояс", errInvalidSettings)
 	}
 	if _, err := time.LoadLocation(s.Timezone); err != nil {
@@ -139,7 +139,7 @@ func validateUserSettings(s *userSettings) error {
 }
 
 type settingsPatch struct {
-	ExpectedVersion *int64 `json:"expected_version"`
+	ExpectedVersion *int64  `json:"expected_version"`
 	Language        *string `json:"language"`
 	Timezone        *string `json:"timezone"`
 	Sync            *struct {

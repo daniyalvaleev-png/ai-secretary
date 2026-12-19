@@ -27,6 +27,7 @@ type Notifier interface {
 
 // App — всё, что нужно действиям. Пустые поля значат «не настроено».
 type App struct {
+	RuntimeContext   context.Context
 	AgentURL         string
 	AgentKey         string // AGENT_API_KEY — пропуск к агенту
 	Mailer           ReplySender
@@ -38,7 +39,8 @@ type App struct {
 	Notify           Notifier
 	Events           *EventHub // лента для приложения: смена статусов попадает туда сразу
 
-	wg sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться
+	operations accountOperationSet
+	wg         sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться
 }
 
 var (

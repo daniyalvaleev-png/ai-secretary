@@ -308,13 +308,28 @@ func TestGatewayMigrationV4ToV5PreservesScopedData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Upgrade to v5 and rerun migration to verify idempotency and integrity.
+	// Verify the original v5 step independently before applying the review migration.
+	v5, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = migrateGateway(ctx, v5, dir, gatewayMigrations[:5]); err != nil {
+		v5.Close()
+		t.Fatal(err)
+	}
+	migrationScalar(t, v5, 5, `PRAGMA user_version`)
+	if err = v5.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade to the current version and rerun migration to verify idempotency and integrity.
 	for range 2 {
 		upgraded, err := openGatewayDatabase(ctx, path, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		migrationScalar(t, upgraded, 5, `PRAGMA user_version`)
+		migrationScalar(t, upgraded, len(gatewayMigrations), `PRAGMA user_version`)
+		migrationScalar(t, upgraded, 1, `SELECT config_revision FROM mail_accounts WHERE id=10`)
 		migrationScalar(t, upgraded, "ok", `PRAGMA integrity_check`)
 		migrationScalar(t, upgraded, 0, `SELECT count(*) FROM pragma_foreign_key_check`)
 		migrationScalar(t, upgraded, 1, `SELECT enabled FROM mail_accounts WHERE id=10`)
@@ -325,4 +340,29 @@ func TestGatewayMigrationV4ToV5PreservesScopedData(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestReviewAccountRevisionMigrationRollback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v5.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations[:5]); err != nil {
+		t.Fatal(err)
+	}
+	migrationExec(t, raw, `CREATE TRIGGER mail_account_revision AFTER INSERT ON mail_accounts BEGIN SELECT 1; END`)
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations); err == nil {
+		t.Fatal("migration unexpectedly passed")
+	}
+	migrationScalar(t, raw, 5, `PRAGMA user_version`)
+	migrationScalar(t, raw, 0, `SELECT count(*) FROM pragma_table_info('mail_accounts') WHERE name='config_revision'`)
+	migrationExec(t, raw, `DROP TRIGGER mail_account_revision`)
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations); err != nil {
+		t.Fatal(err)
+	}
+	migrationScalar(t, raw, 6, `PRAGMA user_version`)
 }

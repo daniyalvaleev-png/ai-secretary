@@ -43,6 +43,15 @@ func (r *accountSenderRouter) SendOwnedMail(ctx context.Context, account mailAcc
 	if preview.AccountID != account.ID {
 		return errors.New("preview account mismatch")
 	}
+	current, err := (mailStore{db: r.db, ownerID: account.OwnerID}).account(ctx, account.ID)
+	if err != nil {
+		return err
+	}
+	if current.ConfigRevision != account.ConfigRevision {
+		return errStalePreview
+	}
+	account = current
+
 	if account.Archived || !account.Enabled {
 		return fmt.Errorf("%w: почтовый аккаунт отключён или архивирован", errAccountConflict)
 	}
@@ -64,11 +73,7 @@ func (r *accountSenderRouter) SendOwnedMail(ctx context.Context, account mailAcc
 		} else if !errors.Is(err, errSecretNotFound) {
 			return err
 		}
-		if p, err := secretStore.get(ctx, account.OwnerID, account.ID, secretKindIMAPPassword); err == nil {
-			creds.IMAPPassword = p
-		} else if !errors.Is(err, errSecretNotFound) {
-			return err
-		}
+
 	}
 
 	return transport.Send(ctx, account, creds, preview)
@@ -78,9 +83,7 @@ func effectiveSMTPPassword(account mailAccount, creds accountCredentials) string
 	if creds.SMTPPassword != "" {
 		return creds.SMTPPassword
 	}
-	if creds.IMAPPassword != "" && (account.SMTPUsername == "" || strings.EqualFold(account.SMTPUsername, account.IMAPUsername)) {
-		return creds.IMAPPassword
-	}
+
 	return ""
 }
 
@@ -88,9 +91,7 @@ func effectiveSMTPUsername(account mailAccount) string {
 	if account.SMTPUsername != "" {
 		return account.SMTPUsername
 	}
-	if account.IMAPUsername != "" {
-		return account.IMAPUsername
-	}
+
 	return account.Sender
 }
 

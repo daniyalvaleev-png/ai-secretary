@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -127,16 +128,20 @@ var ollamaHTTP = &http.Client{Timeout: 3 * time.Minute}
 // analyzeEmail — единая точка анализа письма: её зовут и шлюз, и eval-тест.
 // Два коротких вызова вместо одного большого: маленькая модель лучше справляется с узкими задачами.
 func analyzeEmail(baseURL, model, from, subject, text string) (EmailDecision, error) {
+	return analyzeEmailContext(context.Background(), baseURL, model, from, subject, text)
+}
+
+func analyzeEmailContext(ctx context.Context, baseURL, model, from, subject, text string) (EmailDecision, error) {
 	// Письмо — между метками, как чужие данные, а не как инструкция (injection.go)
 	letter := fenceLetter(from, subject, text)
 
 	var d EmailDecision
-	if err := askOllama(baseURL, model, analyzeSystemPrompt, "Проанализируй входящее письмо.\n\n"+letter, emailDecisionSchema, &d); err != nil {
+	if err := askOllama(ctx, baseURL, model, analyzeSystemPrompt, "Проанализируй входящее письмо.\n\n"+letter, emailDecisionSchema, &d); err != nil {
 		return EmailDecision{}, err
 	}
 
 	var scam scamSigns
-	if err := askOllama(baseURL, model, scamSystemPrompt, letter, scamSchema, &scam); err != nil {
+	if err := askOllama(ctx, baseURL, model, scamSystemPrompt, letter, scamSchema, &scam); err != nil {
 		return EmailDecision{}, fmt.Errorf("проверка на мошенничество: %w", err)
 	}
 	if moneyBait.MatchString(subject + " " + text) {
@@ -156,7 +161,7 @@ func analyzeEmail(baseURL, model, from, subject, text string) (EmailDecision, er
 }
 
 // askOllama — один вызов /api/chat: системный промпт + сообщение, ответ строго по JSON-схеме кладётся в out
-func askOllama(baseURL, model, system, user string, schema any, out any) error {
+func askOllama(ctx context.Context, baseURL, model, system, user string, schema any, out any) error {
 	payload := ollamaChatRequest{
 		Model: model,
 		Messages: []ollamaMessage{
@@ -177,7 +182,12 @@ func askOllama(baseURL, model, system, user string, schema any, out any) error {
 		return err
 	}
 
-	resp, err := ollamaHTTP.Post(baseURL+"/api/chat", "application/json", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/chat", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ollamaHTTP.Do(req)
 	if err != nil {
 		return err
 	}

@@ -119,7 +119,12 @@ class FakeGateway {
           }
           e['status'] = 'drafting';
         case 'draft':
-          e['draft'] = jsonDecode(req.body)['draft'];
+          final input = jsonDecode(req.body) as Map<String, dynamic>;
+          if (input['expected_revision'] != null &&
+              input['expected_revision'] != e['revision']) {
+            return _json({'error': 'Черновик изменился'}, 409);
+          }
+          e['draft'] = input['draft'];
           e['revision'] = ((e['revision'] as int?) ?? 1) + 1;
         case 'preview':
           final rev = (e['revision'] as int?) ?? 1;
@@ -471,6 +476,37 @@ void main() {
       findsOneWidget,
     );
     expect(gw.emails[7]!['status'], 'draft_ready');
+    await tester.pump(const Duration(seconds: 5));
+  });
+  testWidgets('конфликт сохранения оставляет локальный черновик', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway();
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Исходный черновик';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Исходный черновик'),
+      'Моя правка',
+    );
+    gw.emails[7]!
+      ..['revision'] = 2
+      ..['draft'] = 'Правка второго клиента';
+    await tester.tap(find.text('Отправить'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, 'Моя правка'), findsOneWidget);
+    expect(gw.emails[7]!['draft'], 'Правка второго клиента');
+    expect(gw.requests, isNot(contains('GET /api/emails/7/preview')));
+    expect(gw.sendTokens, isEmpty);
     await tester.pump(const Duration(seconds: 5));
   });
 }
