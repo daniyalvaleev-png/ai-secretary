@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -30,6 +29,12 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "adopt-legacy" {
+		if err := runCalendarLegacyAdoption(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	// Разовая команда: go run . google-auth — вход в Google и сохранение google_token.json
 	if len(os.Args) > 1 && os.Args[1] == "google-auth" {
 		if err := runGoogleAuth(); err != nil {
@@ -48,12 +53,12 @@ func main() {
 	if err != nil || (host != "127.0.0.1" && host != "::1" && !(host == "0.0.0.0" && os.Getenv("SECRETARY_CONTAINER") == "1")) {
 		log.Fatal("CALENDAR_ADDR must bind to loopback outside the Compose network")
 	}
-	apiKey := os.Getenv("CALENDAR_API_KEY")
-	if strings.TrimSpace(apiKey) == "" {
+	apiKey := strings.TrimSpace(os.Getenv("CALENDAR_API_KEY"))
+	if apiKey == "" {
 		log.Fatal("❌ Задай CALENDAR_API_KEY в .env — без ключа календарь не запускаю")
 	}
 
-	loc, err := time.LoadLocation(getenvDefault("CALENDAR_TZ", "Europe/Moscow"))
+	loc, err := loadValidLocation(getenvDefault("CALENDAR_TZ", "Europe/Moscow"), nil)
 	if err != nil {
 		log.Fatalf("❌ Кривой CALENDAR_TZ: %v", err)
 	}
@@ -63,16 +68,27 @@ func main() {
 		log.Fatalf("❌ Календарь не поднялся: %v", err)
 	}
 
+	var scoped ScopedCalendar
+	var nonces NonceStore = NewMemoryNonceStore()
 	if local, ok := cal.(*SQLiteCalendar); ok {
 		defer local.Close()
+		scoped = local
+		nonces = local.NonceStore()
+	} else {
+		log.Fatal("only isolated sqlite backend is permitted for multi-owner calendar-mcp runtime")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	watchStopFile(ctx, cancel)
-	server := newMCPServer(cal, loc)
+	server := newMCPServer(scoped, loc)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	auth := &ServiceAuthenticator{
+		CoreKey:    apiKey,
+		DefaultLoc: loc,
+		Nonces:     nonces,
+	}
 
-	log.Printf("📅 Календарь (MCP) слушает http://%s/mcp, часовой пояс %s", addr, loc)
+	log.Printf("📅 Календарь (MCP) слушает http://%s/mcp, часовой пояс по умолчанию %s", addr, loc)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
@@ -88,7 +104,7 @@ func main() {
 		}
 		w.Write([]byte("ok"))
 	})
-	mux.Handle("/mcp", requireAPIKey(apiKey, handler))
+	mux.Handle("/mcp", auth.Middleware(handler))
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: mux,
@@ -128,18 +144,6 @@ func newCalendar(loc *time.Location) (Calendar, error) {
 	default:
 		return nil, fmt.Errorf("CALENDAR_BACKEND=%q, а надо sqlite или google", backend)
 	}
-}
-
-// requireAPIKey пускает только запросы с заголовком Authorization: Bearer <CALENDAR_API_KEY>
-func requireAPIKey(apiKey string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(apiKey)) != 1 {
-			http.Error(w, "нужен заголовок Authorization: Bearer <CALENDAR_API_KEY>", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func getenvDefault(key, def string) string {

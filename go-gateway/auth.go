@@ -110,6 +110,84 @@ func createInitialOwner(login, password string) error {
 	return nil
 }
 
+// activeSessionWatchers immediately cancels in-flight network operations and event
+// subscriptions when a session or user is revoked in this Core process.
+type activeSessionWatchers struct {
+	mu       sync.Mutex
+	nextID   uint64
+	byHash   map[string]map[uint64]context.CancelFunc
+	byOwner  map[int64]map[uint64]context.CancelFunc
+	ownerOf  map[uint64]int64
+	hashOf   map[uint64]string
+}
+
+var activeSessions = &activeSessionWatchers{
+	byHash:  make(map[string]map[uint64]context.CancelFunc),
+	byOwner: make(map[int64]map[uint64]context.CancelFunc),
+	ownerOf: make(map[uint64]int64),
+	hashOf:  make(map[uint64]string),
+}
+
+func (w *activeSessionWatchers) register(tokenHash string, ownerID int64, cancel context.CancelFunc) func() {
+	w.mu.Lock()
+	w.nextID++
+	id := w.nextID
+	if w.byHash[tokenHash] == nil {
+		w.byHash[tokenHash] = make(map[uint64]context.CancelFunc)
+	}
+	w.byHash[tokenHash][id] = cancel
+	if w.byOwner[ownerID] == nil {
+		w.byOwner[ownerID] = make(map[uint64]context.CancelFunc)
+	}
+	w.byOwner[ownerID][id] = cancel
+	w.ownerOf[id] = ownerID
+	w.hashOf[id] = tokenHash
+	w.mu.Unlock()
+
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if h, ok := w.hashOf[id]; ok {
+			delete(w.byHash[h], id)
+			if len(w.byHash[h]) == 0 {
+				delete(w.byHash, h)
+			}
+			delete(w.hashOf, id)
+		}
+		if o, ok := w.ownerOf[id]; ok {
+			delete(w.byOwner[o], id)
+			if len(w.byOwner[o]) == 0 {
+				delete(w.byOwner, o)
+			}
+			delete(w.ownerOf, id)
+		}
+	}
+}
+
+func (w *activeSessionWatchers) revokeSession(tokenHash string) {
+	w.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(w.byHash[tokenHash]))
+	for _, fn := range w.byHash[tokenHash] {
+		cancels = append(cancels, fn)
+	}
+	w.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (w *activeSessionWatchers) revokeOwner(ownerID int64) {
+	w.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(w.byOwner[ownerID]))
+	for _, fn := range w.byOwner[ownerID] {
+		cancels = append(cancels, fn)
+	}
+	w.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
 func setPassword(login, password string) error {
 	login, err := validateCredentials(login, password)
 	if err != nil {
@@ -121,16 +199,53 @@ func setPassword(login, password string) error {
 		return err
 	}
 
-	res, err := db.Exec(`UPDATE users SET password_hash = ? WHERE login = ?`, string(hash), login)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var userID int64
+	err = tx.QueryRow(`UPDATE users SET password_hash = ?, auth_version = auth_version + 1
+		WHERE login = ? RETURNING id`, string(hash), login).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("пользователя %q нет", login)
+	}
+	if err != nil {
+		return err
+	}
+
+	if _, err = tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	activeSessions.revokeOwner(userID)
+	return nil
+}
+
+func revokeAllUserSessions(userID int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE users SET auth_version = auth_version + 1 WHERE id = ?`, userID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("пользователя %q нет", login)
+		return errors.New("пользователь не найден")
 	}
-
-	_, err = db.Exec(`DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = ?)`, login)
-	return err
+	if _, err = tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	activeSessions.revokeOwner(userID)
+	return nil
 }
 
 func countUsers() int {
@@ -177,15 +292,19 @@ func newSession(userID int64) (token string, expires time.Time, err error) {
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	expires = time.Now().Add(sessionTTL)
 
-	_, err = db.Exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		hashToken(token), userID, time.Now().Unix(), expires.Unix())
+	var authVersion int64
+	if err = db.QueryRow(`SELECT auth_version FROM users WHERE id = ?`, userID).Scan(&authVersion); err != nil {
+		return "", time.Time{}, err
+	}
+	_, err = db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		hashToken(token), userID, authVersion, time.Now().Unix(), expires.Unix())
 	return token, expires, err
 }
 
 func userBySession(token string) (User, bool) {
 	var u User
 	err := db.QueryRow(`SELECT u.id, u.login FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = ? AND s.expires_at > ?`, hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Login)
+		WHERE s.token_hash = ? AND s.expires_at > ? AND s.auth_version = u.auth_version`, hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Login)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("⚠️ Проверка сессии: %v", err)
@@ -195,19 +314,23 @@ func userBySession(token string) (User, bool) {
 	return u, true
 }
 
-// Network operations need to stop on revocation even after the HTTP
-// middleware has admitted the request. The final external side effect can
-// already have occurred when cancellation is observed.
+// Network operations and live subscriptions need to stop on revocation even after the HTTP
+// middleware has admitted the request. Revocation in this process cancels immediately via
+// activeSessions; out-of-process CLI revocation is observed within 250ms via SQLite polling.
 func sessionOperationContext(parent context.Context, token string, ownerID int64) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	database := db
+	tokenHash := hashToken(token)
 	valid := func() bool {
 		var id int64
-		err := database.QueryRowContext(ctx, `SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?`,
-			hashToken(token), time.Now().Unix()).Scan(&id)
+		err := database.QueryRowContext(ctx, `SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
+			WHERE s.token_hash=? AND s.expires_at>? AND s.auth_version = u.auth_version`,
+			tokenHash, time.Now().Unix()).Scan(&id)
 		return err == nil && id == ownerID
 	}
+	unregister := activeSessions.register(tokenHash, ownerID, cancel)
 	if !valid() {
+		unregister()
 		cancel()
 		return ctx, cancel
 	}
@@ -228,12 +351,17 @@ func sessionOperationContext(parent context.Context, token string, ownerID int64
 			}
 		}
 	}()
-	return ctx, func() { cancel(); <-done }
+	return ctx, func() { unregister(); cancel(); <-done }
 }
 
 func deleteSession(token string) error {
-	_, err := db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(token))
-	return err
+	tokenHash := hashToken(token)
+	_, err := db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	if err != nil {
+		return err
+	}
+	activeSessions.revokeSession(tokenHash)
+	return nil
 }
 
 func cleanupSessions() {
@@ -389,6 +517,16 @@ func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 	if err := deleteSession(bearerToken(r)); err != nil {
 		log.Print("session revocation failed")
 		writeError(w, http.StatusInternalServerError, "не удалось завершить сессию")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// POST /api/logout-all — отзывает все сессии текущего владельца транзакционно через auth_version
+func (a *authHandlers) logoutAll(w http.ResponseWriter, r *http.Request) {
+	if err := revokeAllUserSessions(currentUser(r).ID); err != nil {
+		log.Print("global session revocation failed")
+		writeError(w, http.StatusInternalServerError, "не удалось завершить все сессии")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

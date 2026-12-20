@@ -9,8 +9,9 @@ import json
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import TypedDict
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -22,8 +23,98 @@ log = logging.getLogger("agent")
 
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 WEEKDAYS_ACC = ["в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу", "в воскресенье"]
+WEEKDAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MONTHS_EN = [
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+]
 DAYS_AHEAD = 14  # насколько вперёд модель может назначать встречи
 WORK_START, WORK_END = 9, 21  # в какие часы владелец вообще готов встречаться
+IANA_TZ_RE = re.compile(r"^(UTC|Etc/GMT[+-]?\d{1,2}|[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){1,2})$")
+
+
+def normalize_language(language: str | None) -> str:
+    code = (language or "ru").strip().lower()
+    return "en" if code.startswith("en") else "ru"
+
+
+def validate_timezone_name(tz_name: str | None) -> str:
+    tz = (tz_name or "Europe/Moscow").strip()
+    if not tz or tz == "Local" or len(tz) > 64 or ".." in tz or not IANA_TZ_RE.match(tz):
+        raise ValueError(f"invalid IANA timezone: {tz!r}")
+    try:
+        ZoneInfo(tz)
+    except ZoneInfoNotFoundError:
+        # On Windows without optional tzdata package, ZoneInfo("UTC") also raises ZoneInfoNotFoundError.
+        # Distinguish "no tzdata installed" from "tzdata installed, unknown zone".
+        try:
+            ZoneInfo("UTC")
+        except ZoneInfoNotFoundError:
+            pass
+        else:
+            raise ValueError(f"unknown IANA timezone: {tz!r}") from None
+    return tz
+
+
+def resolve_today(tz_name: str | None, reference_time: str | None = None) -> date:
+    """Resolve the owner's local calendar date in their IANA timezone.
+
+    Handles midnight crossovers across owner timezones deterministically. When Core
+    supplies an explicit RFC3339 reference_time with UTC offset (derived from Go's
+    embedded tzdata), that exact local instant is honored even on hosts without Python tzdata.
+    """
+    tz = validate_timezone_name(tz_name)
+    zone = None
+    try:
+        zone = ZoneInfo(tz)
+    except ZoneInfoNotFoundError:
+        zone = timezone.utc if tz == "UTC" else None
+
+    if reference_time and reference_time.strip():
+        raw = reference_time.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            raise ValueError("reference_time must include explicit UTC offset")
+        if zone is not None:
+            return dt.astimezone(zone).date()
+        return dt.date()
+
+    if zone is not None:
+        return datetime.now(zone).date()
+    return date.today()
+
+
+def check_local_datetime_in_tz(date_str: str, time_str: str, tz_name: str) -> str | None:
+    """Return an error code ('nonexistent_local_time' or 'ambiguous_local_time') when
+    ZoneInfo is available and the wall-clock time hits a DST gap or fold."""
+    try:
+        zone = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return None
+    naive = datetime.fromisoformat(f"{date_str} {time_str}")
+    dt0 = naive.replace(tzinfo=zone, fold=0)
+    dt1 = naive.replace(tzinfo=zone, fold=1)
+    # Gap check: round-tripping through UTC changes wall clock if time doesn't exist.
+    rt0 = dt0.astimezone(timezone.utc).astimezone(zone)
+    if (rt0.year, rt0.month, rt0.day, rt0.hour, rt0.minute) != (naive.year, naive.month, naive.day, naive.hour, naive.minute):
+        return "nonexistent_local_time"
+    # Fold check: fold=0 and fold=1 have different UTC offsets for an ambiguous local time.
+    if dt0.utcoffset() != dt1.utcoffset():
+        return "ambiguous_local_time"
+    return None
+
+
+def meeting_from_extracted(ex: "Extracted", tz_name: str = "Europe/Moscow") -> "Meeting | None":
+    if not ex["time"]:
+        return None
+    # Do not fabricate a meeting proposal for nonexistent/ambiguous DST wall-clock times.
+    if check_local_datetime_in_tz(ex["date"], ex["time"], tz_name) is not None:
+        return None
+    start = datetime.fromisoformat(f"{ex['date']} {ex['time']}")
+    end = start + timedelta(minutes=ex["duration"])
+    return Meeting(title=ex["title"], start=start.strftime("%Y-%m-%d %H:%M"), end=end.strftime("%Y-%m-%d %H:%M"))
 
 MEETING_SCHEMA = {
     "type": "object",
@@ -60,29 +151,32 @@ class Meeting(TypedDict):
     end: str
 
 
-def date_table(today: date) -> str:
+def date_table(today: date, language: str = "ru") -> str:
     """«сегодня — 2026-10-26, понедельник» и т.д. Модель выбирает дату из таблицы, а не считает сама."""
-    labels = {0: "сегодня", 1: "завтра", 2: "послезавтра"}
+    lang = normalize_language(language)
+    labels = {0: "today", 1: "tomorrow", 2: "day after tomorrow"} if lang == "en" else {0: "сегодня", 1: "завтра", 2: "послезавтра"}
+    names = WEEKDAYS_EN if lang == "en" else WEEKDAYS
     lines = []
     for i in range(DAYS_AHEAD):
         d = today + timedelta(days=i)
         prefix = labels.get(i, "")
-        lines.append(f"{prefix + ' — ' if prefix else ''}{d.isoformat()}, {WEEKDAYS[d.weekday()]}")
+        lines.append(f"{prefix + ' — ' if prefix else ''}{d.isoformat()}, {names[d.weekday()]}")
     return "\n".join(lines)
 
 
-def extract_meeting(sender: str, subject: str, body: str, today: date) -> Extracted | None:
+def extract_meeting(sender: str, subject: str, body: str, today: date, language: str = "ru") -> Extracted | None:
+    lang = normalize_language(language)
     system = f"""Ты достаёшь из письма предложение встретиться, созвониться или прийти на собеседование.
 - "есть_встреча": true, только если отправитель предлагает встречу или звонок в конкретный день.
 - "дата": дата из таблицы ниже, ГГГГ-ММ-ДД. Ничего не считай сам — найди нужный день в таблице. Если день не назван — пустая строка.
-- "время": ЧЧ:ММ, если время названо («в 13 часов 59 минут» = 13:59, «в 6 вечера» = 18:00). Иначе пустая строка.
+- "время": ЧЧ:ММ, если время названо («в 13 часов 59 минут» = 13:59, «в 6 вечера» = 18:00, "at 3pm" = 15:00). Иначе пустая строка.
 - "длительность_минут": если сказано, иначе 60.
-- "название": 2–5 слов, например «Встреча с Васей в парке».
+- "название": 2–5 слов, например «Встреча с Васей в парке» или "Call with Alex".
 
 {FENCE_RULE}
 
-Таблица дат:
-{date_table(today)}"""
+Таблица дат ({lang}):
+{date_table(today, lang)}"""
 
     resp = extractor.invoke([SystemMessage(system), HumanMessage(fence_letter(sender, subject, body))])
     try:
@@ -138,16 +232,22 @@ def date_from_words(text: str, today: date) -> date | None:
     low = text.lower()
     if d := explicit_date(low, today):  # явная дата важнее «завтра»
         return d
-    if "следующ" in low:  # «в следующую пятницу» — неоднозначно, пусть решает модель
+    m_en = re.search(r"\b(" + "|".join(MONTHS_EN) + r")\s+(\d{1,2})\b", low)
+    if m_en:
+        return nearest_date(int(m_en[2]), MONTHS_EN.index(m_en[1]) + 1, today)
+    if "следующ" in low or "next " in low:  # «в следующую пятницу» — неоднозначно, пусть решает модель
         return None
-    if "послезавтра" in low:  # проверяем раньше «завтра» — оно сидит внутри «послезавтра»
+    if "послезавтра" in low or "day after tomorrow" in low:
         return today + timedelta(days=2)
-    if "завтра" in low:
+    if "завтра" in low or re.search(r"\btomorrow\b", low):
         return today + timedelta(days=1)
-    if "сегодня" in low:
+    if "сегодня" in low or re.search(r"\btoday\b", low):
         return today
     for weekday, root in enumerate(WEEKDAY_ROOTS):
         if re.search(r"\b(в|во)\s+" + root, low):
+            return today + timedelta(days=(weekday - today.weekday()) % 7 or 7)
+    for weekday, name in enumerate(WEEKDAYS_EN):
+        if re.search(r"\bon\s+" + name.lower() + r"\b", low):
             return today + timedelta(days=(weekday - today.weekday()) % 7 or 7)
     return None
 

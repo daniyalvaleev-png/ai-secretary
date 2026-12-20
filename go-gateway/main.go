@@ -148,6 +148,11 @@ func run() error {
 		AgentURL:       getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
 		AgentKey:       os.Getenv("AGENT_API_KEY"),
 		Secrets:        secrets,
+		ScopedEvents:   NewScopedEventHub(200, DefaultResourceOwnerVerifier(db)),
+	}
+	if calURL, calKey := strings.TrimSpace(os.Getenv("CALENDAR_URL")), strings.TrimSpace(os.Getenv("CALENDAR_API_KEY")); calURL != "" && calKey != "" {
+		app.Calendar = &CalendarClient{URL: calURL, APIKey: calKey}
+		app.ScopedCalendar = app.Calendar
 	}
 	// Legacy transports operate on global UID state or credentials. No runtime flag can start them.
 	// Scoped multi-account external transports remain off by default until explicitly opted in.

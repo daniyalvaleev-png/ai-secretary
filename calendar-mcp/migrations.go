@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	calendarSchemaVersion = 1
+	calendarSchemaVersion = 2
 	calendarApplicationID = 0x41495343 // AISC
 )
 
@@ -30,7 +30,7 @@ func openCalendarDatabase(ctx context.Context, path string, existingOnly bool) (
 		uriPath = "/" + uriPath
 	}
 	uri := url.URL{Scheme: "file", Path: uriPath}
-	query := url.Values{"_pragma": {"busy_timeout(5000)"}, "_txlock": {"immediate"}}
+	query := url.Values{"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
 	if existingOnly {
 		query.Set("mode", "rw")
 	} else {
@@ -50,6 +50,10 @@ func openCalendarDatabase(ctx context.Context, path string, existingOnly bool) (
 }
 
 func migrateCalendar(ctx context.Context, db *sql.DB) error {
+	return migrateCalendarTo(ctx, db, calendarSchemaVersion)
+}
+
+func migrateCalendarTo(ctx context.Context, db *sql.DB, targetVersion int) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -65,25 +69,72 @@ func migrateCalendar(ctx context.Context, db *sql.DB) error {
 	if err = claimCalendarSchema(ctx, tx, version); err != nil {
 		return err
 	}
-	switch version {
-	case 0:
-		for _, statement := range []string{
-			`CREATE TABLE IF NOT EXISTS events (
+	for version < targetVersion {
+		switch version {
+		case 0:
+			for _, statement := range []string{
+				`CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     start_unix INTEGER NOT NULL,
     end_unix INTEGER NOT NULL,
     description TEXT NOT NULL DEFAULT ''
    )`,
-			// Calendar is a separate SQLite file. Core must validate any future owner assignment.
-			`ALTER TABLE events ADD COLUMN owner_id INTEGER CHECK
+				// Calendar is a separate SQLite file. Core must validate any future owner assignment.
+				`ALTER TABLE events ADD COLUMN owner_id INTEGER CHECK
      (owner_id IS NULL OR (typeof(owner_id) = 'integer' AND owner_id > 0))`,
-			`CREATE INDEX events_owner_interval ON events(owner_id,start_unix,end_unix)`,
-			`PRAGMA user_version=1`,
-		} {
-			if _, err = tx.ExecContext(ctx, statement); err != nil {
-				return fmt.Errorf("calendar migration 1: %w", err)
+				`CREATE INDEX events_owner_interval ON events(owner_id,start_unix,end_unix)`,
+				`PRAGMA user_version=1`,
+			} {
+				if _, err = tx.ExecContext(ctx, statement); err != nil {
+					return fmt.Errorf("calendar migration 1: %w", err)
+				}
 			}
+			version = 1
+		case 1:
+			for _, statement := range []string{
+				`ALTER TABLE events ADD COLUMN external_id TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE events ADD COLUMN source TEXT NOT NULL DEFAULT 'local'`,
+				`ALTER TABLE events ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE events ADD COLUMN free INTEGER NOT NULL DEFAULT 0 CHECK(free IN (0, 1))`,
+				`ALTER TABLE events ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE events ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)`,
+				`ALTER TABLE events ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE events ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
+				`CREATE UNIQUE INDEX events_owner_external_id
+					ON events(owner_id, external_id) WHERE owner_id IS NOT NULL AND external_id <> ''`,
+				`CREATE TABLE calendar_service_nonces (
+					nonce TEXT PRIMARY KEY,
+					owner_id INTEGER NOT NULL CHECK(owner_id > 0),
+					scope TEXT NOT NULL,
+					expires_at INTEGER NOT NULL
+				) STRICT`,
+				`CREATE INDEX calendar_service_nonces_expires ON calendar_service_nonces(expires_at)`,
+				`CREATE TABLE calendar_idempotency (
+					owner_id INTEGER NOT NULL CHECK(owner_id > 0),
+					idempotency_key TEXT NOT NULL CHECK(length(trim(idempotency_key)) > 0),
+					request_hash TEXT NOT NULL,
+					event_id TEXT NOT NULL,
+					response_json TEXT NOT NULL,
+					created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+					PRIMARY KEY (owner_id, idempotency_key)
+				) STRICT, WITHOUT ROWID`,
+				`CREATE TABLE calendar_legacy_adoptions (
+					legacy_event_id TEXT PRIMARY KEY REFERENCES events(id),
+					adopted_event_id TEXT NOT NULL UNIQUE REFERENCES events(id),
+					owner_id INTEGER NOT NULL CHECK(owner_id > 0),
+					evidence TEXT NOT NULL CHECK(length(trim(evidence)) > 0),
+					confirmed_at INTEGER NOT NULL DEFAULT (unixepoch())
+				) STRICT`,
+				`PRAGMA user_version=2`,
+			} {
+				if _, err = tx.ExecContext(ctx, statement); err != nil {
+					return fmt.Errorf("calendar migration 2: %w", err)
+				}
+			}
+			version = 2
+		default:
+			return fmt.Errorf("unsupported calendar migration step from %d", version)
 		}
 	}
 	return tx.Commit()

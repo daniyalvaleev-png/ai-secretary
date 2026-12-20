@@ -123,7 +123,7 @@ def supervise(args):
     for name in configs:
         excluded = legacy_credentials | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
                                          else ({"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"} if name == "agent"
-                                               else {"CALENDAR_API_KEY", "CALENDAR_URL"}))
+                                               else set()))
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
     for cwd, command in configs.values():
         if not Path(command[0]).is_file():

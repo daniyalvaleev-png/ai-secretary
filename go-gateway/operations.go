@@ -28,7 +28,7 @@ func validateServiceConfig(cfg Config, addr string) error {
 	if cfg.Interval <= 0 {
 		return errors.New("CHECK_INTERVAL must be positive")
 	}
-	for _, key := range []string{"AGENT_URL", "OLLAMA_URL"} {
+	for _, key := range []string{"AGENT_URL", "OLLAMA_URL", "CALENDAR_URL"} {
 		value := os.Getenv(key)
 		if value == "" {
 			continue
@@ -127,7 +127,17 @@ func (s *integrationState) diagnose(w http.ResponseWriter, r *http.Request, app 
 		states["owner"] = "ok"
 	}
 	endpoints := map[string]string{"agent": app.AgentURL + "/readyz", "ollama": ollama + "/api/tags"}
-	states["calendar"] = "blocked"
+	if app.Calendar != nil && strings.TrimSpace(app.Calendar.URL) != "" {
+		calBase := strings.TrimSuffix(strings.TrimSpace(app.Calendar.URL), "/mcp")
+		endpoints["calendar"] = strings.TrimRight(calBase, "/") + "/readyz"
+	} else {
+		states["calendar"] = "blocked"
+	}
+	if app.ScopedEvents != nil {
+		states["events"] = "volatile"
+	} else {
+		states["events"] = "disabled"
+	}
 	type result struct{ name, state string }
 	results := make(chan result, len(endpoints))
 	for name, endpoint := range endpoints {

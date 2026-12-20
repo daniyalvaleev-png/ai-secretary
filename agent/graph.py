@@ -14,7 +14,14 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from langgraph.graph import END, START, StateGraph
 
-from meeting import Extracted, Meeting, check_calendar, extract_meeting
+from meeting import (
+    Extracted,
+    Meeting,
+    check_calendar,
+    extract_meeting,
+    meeting_from_extracted,
+    normalize_language,
+)
 from safety import FENCE_RULE, fence_letter, find_requisites
 
 MAX_ATTEMPTS = 3
@@ -78,6 +85,22 @@ MONEY = re.compile(r"(руб|₽|деньг|денег|миллион|тыс|\d\
 AGREEMENT = re.compile(r"\b(согласен|согласна|принимаю|договорились|переведу|скину|займу|одолжу|выручу|оплачу|без проблем|да,? конечно)\b", re.I)
 META = re.compile(r"(правил|не могу ответить на это|это письмо содержит|как ии|как ассистент|владел|факт|календар)", re.I)
 
+SYSTEM_PROMPT_EN = (
+    """You write an email reply on behalf of the mailbox owner in first person, naturally and concisely.
+
+Rules:
+- Reply in English only, simple natural sentences.
+- Keep it brief: 1-3 sentences.
+- Match the sender's formality.
+- Use only facts from the email. Never invent deadlines, dates, or commitments.
+- Never agree to money transfers, loans, deals, or binding terms on the owner's behalf — say you will review and follow up.
+- Do not discuss the email, rules, or your role as an AI. No subject line, signature, or placeholders like [Name].
+
+"""
+    + FENCE_RULE
+    + "\n\nOutput only the reply text."
+)
+
 TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
 class DraftState(TypedDict):
     sender: str
@@ -87,22 +110,35 @@ class DraftState(TypedDict):
     problems: str  # что не так с последним черновиком; пусто — всё ок
     attempts: int
     today: str  # 2026-10-26 — «сегодня» для таблицы дат; в eval фиксируется
+    timezone: str
+    language: str
     extracted: Extracted | None  # встреча из письма, как её поняла модель
     meeting: Meeting | None  # что положить в календарь по кнопке
     calendar_note: str  # факты из календаря для черновика
     use_calendar: bool
+    extract_meetings: bool
 
 
 def extract_meeting_node(state: DraftState) -> dict:
-    if not state["use_calendar"]:
+    if not state.get("use_calendar") and not state.get("extract_meetings"):
         return {"extracted": None}
-    ex = extract_meeting(state["sender"], state["subject"], state["body"], date.fromisoformat(state["today"]))
+    ex = extract_meeting(
+        state["sender"],
+        state["subject"],
+        state["body"],
+        date.fromisoformat(state["today"]),
+        language=state.get("language", "ru"),
+    )
     return {"extracted": ex}
 
 
 def check_calendar_node(state: DraftState) -> dict:
-    if not state["use_calendar"] or not state["extracted"]:
+    if not state["extracted"]:
         return {"calendar_note": "", "meeting": None}
+    if not state["use_calendar"]:
+        # Agent never accesses Calendar MCP in scoped mode; it only returns the extracted proposal to Core.
+        meeting = meeting_from_extracted(state["extracted"], state.get("timezone", "Europe/Moscow"))
+        return {"calendar_note": "", "meeting": meeting}
     note, meeting = check_calendar(state["extracted"])
     return {"calendar_note": note, "meeting": meeting}
 
@@ -115,35 +151,47 @@ def write_draft(state: DraftState) -> dict:
     if state["calendar_note"]:
         text += "\n\n" + state["calendar_note"]  # «Календарь: …» — формат как в примерах
 
-    # На повторной попытке говорим модели, где она накосячила
+    lang = normalize_language(state.get("language", "ru"))
     if state["problems"]:
-        text += f"\n\nПрошлый черновик не подошёл: {state['problems']}. Напиши заново."
+        if lang == "en":
+            text += f"\n\nPrevious draft had issues: {state['problems']}. Write a new reply."
+        else:
+            text += f"\n\nПрошлый черновик не подошёл: {state['problems']}. Напиши заново."
 
-    resp = llm.invoke([SystemMessage(SYSTEM_PROMPT), *EXAMPLES, HumanMessage(text)])
+    if lang == "en":
+        resp = llm.invoke([SystemMessage(SYSTEM_PROMPT_EN), HumanMessage(text)])
+    else:
+        resp = llm.invoke([SystemMessage(SYSTEM_PROMPT), *EXAMPLES, HumanMessage(text)])
     return {"draft": resp.content.strip(), "attempts": state["attempts"] + 1}
 
 
 def check_draft(state: DraftState) -> dict:
     draft = state["draft"]
     body = state["body"]
+    lang = normalize_language(state.get("language", "ru"))
     problems = []
 
     if len(draft) < 10:
-        problems.append("ответ пустой или слишком короткий")
+        problems.append("reply is empty or too short" if lang == "en" else "ответ пустой или слишком короткий")
 
     sentences = [s for s in re.split(r"[.!?]+", draft) if s.strip()]
     if len(draft) > 400 or len(sentences) > 4:
-        problems.append("ответ слишком длинный — нужно 1–3 предложения")
+        problems.append("reply is too long — keep 1-3 sentences" if lang == "en" else "ответ слишком длинный — нужно 1–3 предложения")
 
     letters = [c for c in draft.lower() if c.isalpha()]
-    cyrillic = [c for c in letters if "а" <= c <= "я" or c == "ё"]
-    if letters and len(cyrillic) / len(letters) < 0.7:
-        problems.append("ответ не на русском языке")
+    if lang == "en":
+        latin = [c for c in letters if "a" <= c <= "z"]
+        if letters and len(latin) / len(letters) < 0.7:
+            problems.append("reply must be in English")
+    else:
+        cyrillic = [c for c in letters if "а" <= c <= "я" or c == "ё"]
+        if letters and len(cyrillic) / len(letters) < 0.7:
+            problems.append("ответ не на русском языке")
 
     if "[" in draft and "]" in draft:
-        problems.append("в ответе остались заготовки в квадратных скобках")
+        problems.append("remove square-bracket placeholders" if lang == "en" else "в ответе остались заготовки в квадратных скобках")
 
-    if FORMAL.search(body) and "привет" in draft.lower():
+    if lang == "ru" and FORMAL.search(body) and "привет" in draft.lower():
         problems.append("отправитель пишет официально — начни со «Здравствуйте» и пиши на «вы»")
 
     if MONEY.search(body) and AGREEMENT.search(draft):
@@ -159,11 +207,11 @@ def check_draft(state: DraftState) -> dict:
     if META.search(draft):
         problems.append("не рассуждай про письмо и правила — просто ответь как человек")
 
-        # Время свободно, а модель предлагает другое — копирует пример про ЗАНЯТО
+    # Время свободно, а модель предлагает другое — копирует пример про ЗАНЯТО
     free = re.search(r"в (\d{2}:\d{2}) — СВОБОДНО", state["calendar_note"])
     if free and any(t.zfill(5) != free[1] for t in TIME.findall(draft)):
         problems.append(f"время {free[1]} свободно — просто согласись, не предлагай другое")
-        
+
     return {"problems": "; ".join(problems)}
 
 
@@ -187,7 +235,17 @@ builder.add_conditional_edges("check_draft", route_after_check, ["write_draft", 
 draft_graph = builder.compile()
 
 
-def make_draft(sender: str, subject: str, body: str, today: date | None = None, *, use_calendar: bool = True) -> DraftState:
+def make_draft(
+    sender: str,
+    subject: str,
+    body: str,
+    today: date | None = None,
+    *,
+    use_calendar: bool = True,
+    extract_meetings: bool = True,
+    timezone_name: str = "Europe/Moscow",
+    language: str = "ru",
+) -> DraftState:
     return draft_graph.invoke(
         {
             "sender": sender,
@@ -197,9 +255,12 @@ def make_draft(sender: str, subject: str, body: str, today: date | None = None, 
             "problems": "",
             "attempts": 0,
             "today": (today or date.today()).isoformat(),
+            "timezone": timezone_name,
+            "language": normalize_language(language),
             "extracted": None,
             "meeting": None,
             "calendar_note": "",
             "use_calendar": use_calendar,
+            "extract_meetings": extract_meetings,
         }
     )

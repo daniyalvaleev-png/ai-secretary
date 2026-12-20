@@ -132,12 +132,13 @@ def smoke(with_browser, web_dir, port, evidence=None):
             run("start")
             for _ in range(40):
                 code, status = request(base, "/api/status")
-                if code == 200 and all(status[k] == "ok" for k in ("agent", "ollama")):
+                if code == 200 and all(status.get(k) == "ok" for k in ("agent", "ollama", "calendar")):
                     break
                 time.sleep(1)
             else:
                 raise RuntimeError("Fixture dependencies unavailable")
-            assert all(status[k] == "blocked" for k in ("imap", "smtp", "gmail", "telegram", "calendar"))
+            assert all(status[k] == "blocked" for k in ("imap", "smtp", "gmail", "telegram"))
+            assert status.get("events") == "volatile"
             assert request(base, "/api/emails")[0] == 401
             code, auth = request(base, "/api/login", data={"login": LOGIN, "password": password})
             assert code == 200
@@ -155,10 +156,38 @@ def smoke(with_browser, web_dir, port, evidence=None):
             _, preview = request(base, path + "/preview", token)
             assert preview["message_id"] == UID and preview["draft"] == mail["draft"]
             assert preview["from"] == "sender@example.invalid"
-            assert request(base, path + "/calendar", token, {})[0] == 503
-            assert request(base, "/api/calendar", token)[0] == 503
-            assert request(base, "/api/events", token)[0] == 503
             assert request(base, path + "/send", token, {"preview_token": preview["preview_token"]})[0] == 503
+            # Verify owner-scoped calendar CRUD, conflict handling, DST rejection, email link deduplication, and scoped volatile events.
+            code, ev_state = request(base, "/api/events", token)
+            assert code == 200 and ev_state["schema_version"] == 1 and ev_state["durable"] is False
+            code, created_ev = request(base, "/api/calendar/events", token, {
+                "title": "Smoke Meeting",
+                "start": "2026-10-28 14:00",
+                "end": "2026-10-28 15:00",
+                "external_id": "smoke-ext-1",
+            })
+            assert code == 201 and created_ev["event"]["id"]
+            assert request(base, "/api/calendar/events", token, {
+                "title": "Conflicting Meeting",
+                "start": "2026-10-28 14:30",
+                "end": "2026-10-28 15:30",
+            })[0] == 409
+            assert request(base, "/api/calendar/events", token, {
+                "title": "DST Gap",
+                "start": "2026-03-08 02:30",
+                "timezone": "America/New_York",
+            })[0] == 400
+            code, linked = request(base, path + "/calendar", token, {
+                "title": "From Smoke Mail",
+                "start": "2026-10-29 10:00",
+                "end": "2026-10-29 11:00",
+            })
+            assert code == 201 and linked["event"]["id"]
+            assert request(base, path + "/calendar", token, {
+                "title": "From Smoke Mail",
+                "start": "2026-10-29 10:00",
+                "end": "2026-10-29 11:00",
+            })[0] == 409
             # Verify multi-account CRUD, SSRF block, encrypted credentials and user settings persist across restart.
             code, created_acc = request(base, "/api/accounts", token, {
                 "provider": "imap",
@@ -191,8 +220,9 @@ def smoke(with_browser, web_dir, port, evidence=None):
             assert request(base, path, token)[1]["draft"] == mail["draft"]
             assert request(base, f"/api/accounts/{created_acc['id']}", token)[1]["has_imap_password"] is True
             assert request(base, "/api/settings", token)[1]["timezone"] == "Asia/Almaty"
-            assert request(base, "/api/calendar", token)[0] == 503
-            print("API: scoped draft, multi-account, settings and session persisted across restart. External delivery and shared calendar blocked.")
+            code, cal_after = request(base, "/api/calendar?from=2026-10-28&to=2026-10-30", token)
+            assert code == 200 and len(cal_after["events"]) == 2 and cal_after["timezone"] == "Asia/Almaty"
+            print("API: scoped draft, isolated calendar, volatile scoped events, multi-account, settings and session persisted across restart. External delivery blocked.")
         except Exception:
             for name in ("supervisor", "core", "agent", "calendar"):
                 log = instance / (name + ".log")

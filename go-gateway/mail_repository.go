@@ -71,10 +71,17 @@ type scopedMessage struct {
 	Draft                string    `json:"draft"`
 	Revision             int64     `json:"revision"`
 	AnalysisStatus       string    `json:"analysis_status"`
+	MeetingTitle         string    `json:"meeting_title"`
+	MeetingStart         string    `json:"meeting_start"`
+	MeetingEnd           string    `json:"meeting_end"`
+	CalendarNote         string    `json:"calendar_note"`
+	CalendarEventID      string    `json:"calendar_event_id"`
+	CalendarStatus       string    `json:"calendar_status,omitempty"`
 }
 
 const scopedMessageColumns = `id,account_id,uid,folder,uidvalidity,from_addr,subject,body,received_at,
- urgency,requires_confirmation,suggested_action,suspicious,suspicion_reason,status,draft,revision,analysis_status`
+ urgency,requires_confirmation,suggested_action,suspicious,suspicion_reason,status,draft,revision,analysis_status,
+ meeting_title,meeting_start,meeting_end,calendar_note,calendar_event_id,calendar_status`
 
 const mailAccountSelectSQL = `SELECT
  a.id, a.owner_id, a.provider, a.account_key, a.display_name, a.sender_address,
@@ -117,7 +124,9 @@ func scanScopedMessage(row interface{ Scan(...any) error }) (scopedMessage, erro
 	err := row.Scan(&message.ID, &message.AccountID, &message.SourceUID, &message.Folder, &message.UIDValidity,
 		&message.From, &message.Subject, &message.Body, &unix, &message.Urgency, &message.RequiresConfirmation,
 		&message.SuggestedAction, &message.Suspicious, &message.SuspicionReason, &message.Status, &message.Draft,
-		&message.Revision, &message.AnalysisStatus)
+		&message.Revision, &message.AnalysisStatus,
+		&message.MeetingTitle, &message.MeetingStart, &message.MeetingEnd,
+		&message.CalendarNote, &message.CalendarEventID, &message.CalendarStatus)
 	message.ClientID = message.ID
 	message.ReceivedAt = time.Unix(unix, 0).UTC()
 	return message, err

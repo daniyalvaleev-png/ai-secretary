@@ -51,7 +51,7 @@ func TestCalendarMigrationKeepsHistoryUnassignedAndIsRepeatable(t *testing.T) {
 		if err = cal.db.QueryRow(`SELECT owner_id FROM events WHERE id='historic'`).Scan(&owner); err != nil || owner.Valid {
 			t.Fatal("historical event was assigned", owner, err)
 		}
-		if err = cal.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 1 {
+		if err = cal.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != calendarSchemaVersion {
 			t.Fatal("schema version", version, err)
 		}
 		var marker int
@@ -67,10 +67,10 @@ func TestCalendarMigrationKeepsHistoryUnassignedAndIsRepeatable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cal.Close()
-	if _, err = cal.db.Exec(`INSERT INTO events VALUES('scoped','private to owner',110,160,'fixture',17)`); err != nil {
+	if _, err = cal.db.Exec(`INSERT INTO events(id,title,start_unix,end_unix,description,owner_id) VALUES('scoped','private to owner',110,160,'fixture',17)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = cal.db.Exec(`INSERT INTO events VALUES('invalid','invalid owner',110,160,'fixture',0)`); err == nil {
+	if _, err = cal.db.Exec(`INSERT INTO events(id,title,start_unix,end_unix,description,owner_id) VALUES('invalid','invalid owner',110,160,'fixture',0)`); err == nil {
 		t.Fatal("accepted invalid owner")
 	}
 	events, err := cal.ListEvents(ctx, time.Unix(0, 0), time.Unix(300, 0))

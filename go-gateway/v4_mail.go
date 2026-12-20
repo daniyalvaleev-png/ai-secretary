@@ -34,9 +34,18 @@ func migrateScopedMail(ctx context.Context, tx *sql.Tx, _ string) error {
 }
 
 func recoverScopedMail(ctx context.Context, db *sql.DB, ownerLogin string) error {
-	_, err := db.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
+	if _, err := db.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
    ELSE 'send_unknown' END, revision=revision+1
    WHERE owner_id=(SELECT id FROM users WHERE login=?)
-     AND deleted_at IS NULL AND status IN ('drafting','sending')`, ownerLogin)
+     AND deleted_at IS NULL AND status IN ('drafting','sending')`, ownerLogin); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
+   WHERE owner_id=(SELECT id FROM users WHERE login=?)
+     AND deleted_at IS NULL AND calendar_status='adding'`, ownerLogin); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
+   WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='adding'`, ownerLogin)
 	return err
 }

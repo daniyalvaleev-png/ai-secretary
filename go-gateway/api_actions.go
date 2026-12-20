@@ -218,25 +218,102 @@ func (api *mailAPI) draft(from ...string) messageAction {
 			writeActionError(w, ErrNotConfigured{"изолированный агент черновиков"})
 			return
 		}
+		settings, err := store.getSettings(r.Context())
+		if err != nil {
+			settings = defaultUserSettings()
+		}
 		claimed, err := store.update(r.Context(), message.ID, message.Revision, "status='drafting'", nil, from...)
 		if err != nil {
 			writeActionError(w, err)
 			return
 		}
+		sessionHash := hashToken(bearerToken(r))
+		if len(sessionHash) > 16 {
+			sessionHash = sessionHash[:16]
+		}
 		api.app.background(func() {
-			result, err := requestScopedDraft(api.app.AgentURL, api.app.AgentKey, claimed)
+			result, err := requestScopedDraft(api.app.AgentURL, api.app.AgentKey, claimed, settings)
 			status, draft := "draft_failed", claimed.Draft
+			meetingTitle, meetingStart, meetingEnd, calendarNote := claimed.MeetingTitle, claimed.MeetingStart, claimed.MeetingEnd, claimed.CalendarNote
 			if err == nil && result.UID == claimed.ID && result.Problems == "" && strings.TrimSpace(result.Draft) != "" && utf8.RuneCountInString(result.Draft) <= 5000 {
 				status, draft = "draft_ready", result.Draft
+				if result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
+					meetingTitle = strings.TrimSpace(result.Meeting.Title)
+					meetingStart = strings.TrimSpace(result.Meeting.Start)
+					meetingEnd = strings.TrimSpace(result.Meeting.End)
+					calendarNote = api.checkMeetingAvailabilityNote(store.ownerID, sessionHash, settings, meetingStart, meetingEnd)
+				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if _, err = store.update(ctx, claimed.ID, claimed.Revision, "status=?,draft=?", []any{status, draft}, "drafting"); err != nil {
+			updated, updateErr := store.update(ctx, claimed.ID, claimed.Revision,
+				"status=?,draft=?,meeting_title=?,meeting_start=?,meeting_end=?,calendar_note=?",
+				[]any{status, draft, meetingTitle, meetingStart, meetingEnd, calendarNote}, "drafting")
+			if updateErr != nil {
 				log.Print("scoped draft result was not recorded")
+				return
 			}
+			eventType := "message.draft_failed"
+			eventText := "Черновик не получился — можно повторить"
+			if strings.HasPrefix(strings.ToLower(settings.Language), "en") {
+				eventText = "Draft generation failed — you can retry"
+			}
+			if status == "draft_ready" {
+				eventType = "message.draft_ready"
+				eventText = "Черновик готов"
+				if strings.HasPrefix(strings.ToLower(settings.Language), "en") {
+					eventText = "Draft ready"
+				}
+			}
+			api.publishScopedEvent(ctx, ScopedEvent{
+				Type:          eventType,
+				OwnerID:       store.ownerID,
+				AccountID:     updated.AccountID,
+				AggregateType: "message",
+				AggregateID:   strconv.FormatInt(updated.ID, 10),
+				UID:           updated.ID,
+				Revision:      updated.Revision,
+				Status:        updated.Status,
+				Text:          eventText,
+				Important:     true,
+			})
 		})
 		writeJSON(w, 202, claimed)
 	}
+}
+
+// checkMeetingAvailabilityNote checks owner-scoped Calendar MCP availability from Core
+// (never from Agent) and produces a safe localized note without mutating the calendar.
+func (api *mailAPI) checkMeetingAvailabilityNote(ownerID int64, sessionRef string, settings userSettings, start, end string) string {
+	svc := api.calendarService()
+	if svc == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	en := strings.HasPrefix(strings.ToLower(settings.Language), "en")
+	res, err := svc.CheckScopedConflicts(ctx, calendarCaller{
+		OwnerID:    ownerID,
+		SessionRef: sessionRef,
+		Timezone:   settings.Timezone,
+		Language:   settings.Language,
+	}, start, end, 60, "", settings.Timezone)
+	if err != nil {
+		if en {
+			return "Calendar: availability_unknown (calendar service unavailable)"
+		}
+		return "Календарь: availability_unknown (сервис календаря недоступен)"
+	}
+	if res.HasConflicts {
+		if en {
+			return fmt.Sprintf("Calendar: BUSY (%d conflict(s))", len(res.Conflicts))
+		}
+		return fmt.Sprintf("Календарь: ЗАНЯТО (пересечений: %d)", len(res.Conflicts))
+	}
+	if en {
+		return "Calendar: FREE"
+	}
+	return "Календарь: СВОБОДНО"
 }
 
 func (api *mailAPI) buildPreview(r *http.Request, store mailStore, m scopedMessage, expiresAt int64) (mailAccount, mailPreview, error) {
@@ -359,9 +436,28 @@ func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore
 		} // an external side effect may already have occurred
 		done, release := context.WithTimeout(context.Background(), 5*time.Second)
 		defer release()
-		if _, err = store.update(done, claimed.ID, claimed.Revision, "status=?", []any{outcome}, "sending"); err != nil {
+		updated, updateErr := store.update(done, claimed.ID, claimed.Revision, "status=?", []any{outcome}, "sending")
+		if updateErr != nil {
 			log.Print("scoped send result was not recorded")
+			return
 		}
+		evType := "message.send_failed"
+		if outcome == "sent" {
+			evType = "message.sent"
+		} else if outcome == "send_unknown" {
+			evType = "message.send_unknown"
+		}
+		api.publishScopedEvent(done, ScopedEvent{
+			Type:          evType,
+			OwnerID:       store.ownerID,
+			AccountID:     updated.AccountID,
+			AggregateType: "message",
+			AggregateID:   strconv.FormatInt(updated.ID, 10),
+			UID:           updated.ID,
+			Revision:      updated.Revision,
+			Status:        updated.Status,
+			Important:     outcome != "sent",
+		})
 	})
 	writeJSON(w, 202, claimed)
 }

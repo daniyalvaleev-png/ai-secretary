@@ -27,6 +27,7 @@ var gatewayMigrations = []gatewayMigration{
 	{"scoped mail actions and historical adoption", migrateScopedMail},
 	{"multi-account mail, credentials, sync state and user settings", migrateMultiAccountAndSettings},
 	{"account configuration revisions", migrateAccountRevision},
+	{"scoped calendar links and session auth versions", migrateCalendarAndSessions},
 }
 
 const gatewayApplicationID = 0x41495347 // AISG

@@ -200,7 +200,7 @@ func TestIMAPSourceIdentityAtSQLiteBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	migrationExec(t, db, `INSERT INTO users VALUES(1,'first','fixture',0),(2,'second','fixture',0)`)
+	migrationExec(t, db, `INSERT INTO users(id,login,password_hash,created_at) VALUES(1,'first','fixture',0),(2,'second','fixture',0)`)
 	migrationExec(t, db, `INSERT INTO mail_accounts(id,owner_id,provider,account_key) VALUES
   (1,1,'imap','first'),(2,1,'imap','alternative'),(3,2,'imap','first')`)
 
@@ -355,13 +355,13 @@ func TestReviewAccountRevisionMigrationRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	migrationExec(t, raw, `CREATE TRIGGER mail_account_revision AFTER INSERT ON mail_accounts BEGIN SELECT 1; END`)
-	if err = migrateGateway(ctx, raw, dir, gatewayMigrations); err == nil {
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations[:6]); err == nil {
 		t.Fatal("migration unexpectedly passed")
 	}
 	migrationScalar(t, raw, 5, `PRAGMA user_version`)
 	migrationScalar(t, raw, 0, `SELECT count(*) FROM pragma_table_info('mail_accounts') WHERE name='config_revision'`)
 	migrationExec(t, raw, `DROP TRIGGER mail_account_revision`)
-	if err = migrateGateway(ctx, raw, dir, gatewayMigrations); err != nil {
+	if err = migrateGateway(ctx, raw, dir, gatewayMigrations[:6]); err != nil {
 		t.Fatal(err)
 	}
 	migrationScalar(t, raw, 6, `PRAGMA user_version`)

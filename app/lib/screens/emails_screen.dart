@@ -19,11 +19,13 @@ class EmailsScreen extends StatefulWidget {
     required this.api,
     required this.login,
     required this.onLogout,
+    this.onForceLocalLogout,
   });
 
   final ApiClient api;
   final String login;
-  final VoidCallback onLogout;
+  final Future<String?> Function() onLogout;
+  final Future<void> Function()? onForceLocalLogout;
 
   @override
   State<EmailsScreen> createState() => _EmailsScreenState();
@@ -164,7 +166,44 @@ class _EmailsScreenState extends State<EmailsScreen> {
         ],
       ),
     );
-    if (ok == true) widget.onLogout();
+    if (ok != true || !mounted) return;
+    await _performLogout();
+  }
+
+  Future<void> _performLogout() async {
+    final err = await widget.onLogout();
+    if (err == null || !mounted) return;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Выход не подтверждён сервером'),
+        content: Text(
+          'Не удалось отозвать сессию на сервере: $err\n\n'
+          'Сессия на сервере может оставаться активной.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Остаться'),
+          ),
+          if (widget.onForceLocalLogout != null)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'local'),
+              child: const Text('Очистить только здесь'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'retry'),
+            child: const Text('Повторить выход'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'retry') {
+      await _performLogout();
+    } else if (choice == 'local') {
+      await widget.onForceLocalLogout?.call();
+    }
   }
 
   List<Email> get _shown {

@@ -17,10 +17,13 @@ var agentHTTP = &http.Client{
 }
 
 type draftRequest struct {
-	UID     int64  `json:"uid"`
-	Sender  string `json:"sender"`
-	Subject string `json:"subject"`
-	Body    string `json:"body"`
+	UID           int64  `json:"uid"`
+	Sender        string `json:"sender"`
+	Subject       string `json:"subject"`
+	Body          string `json:"body"`
+	Timezone      string `json:"timezone,omitempty"`
+	Language      string `json:"language,omitempty"`
+	ReferenceTime string `json:"reference_time,omitempty"`
 }
 
 type draftResponse struct {
@@ -45,8 +48,29 @@ func requestDraft(agentURL, apiKey string, e StoredEmail) (draftResponse, error)
 	return requestAgentDraft(agentURL, apiKey, "/draft", draftRequest{UID: int64(e.UID), Sender: e.From, Subject: e.Subject, Body: e.Body})
 }
 
-func requestScopedDraft(agentURL, apiKey string, message scopedMessage) (draftResponse, error) {
-	return requestAgentDraft(agentURL, apiKey, "/draft/scoped", draftRequest{UID: message.ID, Sender: message.From, Subject: message.Subject, Body: message.Body})
+func requestScopedDraft(agentURL, apiKey string, message scopedMessage, settings userSettings) (draftResponse, error) {
+	tz := settings.Timezone
+	if tz == "" {
+		tz = "Europe/Moscow"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = time.UTC
+		tz = "UTC"
+	}
+	lang := settings.Language
+	if lang == "" {
+		lang = "ru"
+	}
+	return requestAgentDraft(agentURL, apiKey, "/draft/scoped", draftRequest{
+		UID:           message.ID,
+		Sender:        message.From,
+		Subject:       message.Subject,
+		Body:          message.Body,
+		Timezone:      tz,
+		Language:      lang,
+		ReferenceTime: time.Now().In(loc).Format(time.RFC3339),
+	})
 }
 
 func requestAgentDraft(agentURL, apiKey, path string, input draftRequest) (draftResponse, error) {

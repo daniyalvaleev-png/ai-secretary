@@ -100,15 +100,17 @@ class _EmailScreenState extends State<EmailScreen> {
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
-  Future<void> _run(Future<Email> Function() call) async {
+  Future<bool> _run(Future<Email> Function() call) async {
     setState(() => _working = true);
     try {
       _apply(await call());
+      return true;
     } on ApiException catch (e) {
       if (mounted) {
         _toast(e.message);
         _load();
       } // 409 — значит, письмо уже в другом статусе: покажем актуальный
+      return false;
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -197,14 +199,9 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _addToCalendar() async {
-    await _run(() => widget.api.action(widget.uid, 'calendar'));
-    if (!mounted) return;
-    _toast('Добавляю в календарь…');
-    // Событие создаётся в фоне, а статус письма при этом не меняется —
-    // перечитаем сами, чтобы увидеть «Уже в календаре»
-    Future.delayed(const Duration(seconds: 2), () {
-      if (mounted) _load();
-    });
+    final ok = await _run(() => widget.api.action(widget.uid, 'calendar'));
+    if (!mounted || !ok) return;
+    _toast('Добавлено в календарь');
   }
 
   @override

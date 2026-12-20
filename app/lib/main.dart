@@ -11,7 +11,8 @@ void main() => runApp(SecretaryApp(api: ApiClient()));
 const _tokenKey = 'session_token';
 const _serverKey = 'server_url';
 
-/// Корень приложения: помнит, вошёл ли пользователь, и показывает вход или почту
+/// Корень приложения: помнит, вошёл ли пользователь, сохраняет локальную сессию
+/// при временной недоступности Core и различает ошибку авторизации (401) от сетевого отказа.
 class SecretaryApp extends StatefulWidget {
   const SecretaryApp({super.key, required this.api});
 
@@ -25,6 +26,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
   final _navigator = GlobalKey<NavigatorState>();
   String? _login;
   bool _restoring = true;
+  String? _connectionError;
 
   @override
   void initState() {
@@ -33,27 +35,44 @@ class _SecretaryAppState extends State<SecretaryApp> {
     _restoreSession();
   }
 
-  /// Токен и адрес сервера хранятся между запусками (в вебе — в localStorage браузера)
+  /// Токен и адрес сервера хранятся между запусками (в вебе — в localStorage браузера).
+  /// Локальная сессия удаляется ТОЛЬКО при подтверждённом 401, но не при временном сетевом сбое.
   Future<void> _restoreSession() async {
+    if (mounted) {
+      setState(() {
+        _restoring = true;
+        _connectionError = null;
+      });
+    }
     final prefs = await SharedPreferences.getInstance();
     final server = prefs.getString(_serverKey);
     if (server != null && server.isNotEmpty) widget.api.baseUrl = server;
 
     final saved = prefs.getString(_tokenKey);
     String? login;
+    String? connectionError;
     if (saved != null) {
       widget.api.token = saved;
       try {
         login = await widget.api.me();
+      } on ApiException catch (e) {
+        if (e.isUnauthorized) {
+          // Сервер подтвердил, что сессия недействительна или отозвана.
+          await prefs.remove(_tokenKey);
+          widget.api.token = null;
+        } else {
+          // Временная недоступность Core, таймаут или 5xx: локальную сессию сохраняем.
+          connectionError = e.message;
+        }
       } catch (_) {
-        // Протух или шлюз недоступен — просто покажем вход
-        await prefs.remove(_tokenKey);
-        widget.api.token = null;
+        connectionError =
+            'Сервер временно недоступен (${widget.api.baseUrl})';
       }
     }
     if (!mounted) return;
     setState(() {
       _login = login;
+      _connectionError = connectionError;
       _restoring = false;
     });
   }
@@ -62,15 +81,29 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_tokenKey, widget.api.token!);
     await prefs.setString(_serverKey, widget.api.baseUrl);
-    setState(() => _login = login);
+    setState(() {
+      _login = login;
+      _connectionError = null;
+    });
   }
 
-  Future<void> _logout() async {
+  /// Пытается подтвердить отзыв сессии на сервере.
+  /// Возвращает null при подтверждённом выходе или текст ошибки, если сервер не подтвердил logout.
+  Future<String?> _logout() async {
     try {
       await widget.api.logout();
+    } on ApiException catch (e) {
+      return e.message;
     } catch (_) {
-      // даже если шлюз недоступен — локально всё равно выходим
+      return 'Сервер временно недоступен (${widget.api.baseUrl})';
     }
+    await _forgetSession();
+    return null;
+  }
+
+  /// Принудительная очистка только на текущем устройстве по явному выбору пользователя.
+  Future<void> _forceLocalSignOut() async {
+    widget.api.token = null;
     await _forgetSession();
   }
 
@@ -83,7 +116,12 @@ class _SecretaryAppState extends State<SecretaryApp> {
   Future<void> _forgetSession() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_tokenKey);
-    if (mounted) setState(() => _login = null);
+    if (mounted) {
+      setState(() {
+        _login = null;
+        _connectionError = null;
+      });
+    }
   }
 
   @override
@@ -91,10 +129,21 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final Widget home;
     if (_restoring) {
       home = const Scaffold(body: Center(child: CircularProgressIndicator()));
+    } else if (_connectionError != null) {
+      home = _OfflineSessionScreen(
+        message: _connectionError!,
+        onRetry: _restoreSession,
+        onSignOutLocally: _forceLocalSignOut,
+      );
     } else if (_login == null) {
       home = LoginScreen(api: widget.api, onLoggedIn: _onLoggedIn);
     } else {
-      home = EmailsScreen(api: widget.api, login: _login!, onLogout: _logout);
+      home = EmailsScreen(
+        api: widget.api,
+        login: _login!,
+        onLogout: _logout,
+        onForceLocalLogout: _forceLocalSignOut,
+      );
     }
 
     return MaterialApp(
@@ -120,6 +169,57 @@ class _SecretaryAppState extends State<SecretaryApp> {
         ),
       ),
       home: home,
+    );
+  }
+}
+
+class _OfflineSessionScreen extends StatelessWidget {
+  const _OfflineSessionScreen({
+    required this.message,
+    required this.onRetry,
+    required this.onSignOutLocally,
+  });
+
+  final String message;
+  final VoidCallback onRetry;
+  final VoidCallback onSignOutLocally;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                EmptyState(
+                  icon: Icons.cloud_off,
+                  title: 'Сервер временно недоступен',
+                  subtitle:
+                      '$message\n\nЛокальная сессия сохранена. Повторите подключение, когда Core снова станет доступен.',
+                  action: Column(
+                    children: [
+                      FilledButton.icon(
+                        onPressed: onRetry,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Повторить подключение'),
+                      ),
+                      const SizedBox(height: 8),
+                      TextButton(
+                        onPressed: onSignOutLocally,
+                        child: const Text('Сменить сервер / Войти заново'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

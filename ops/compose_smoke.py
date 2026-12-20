@@ -57,7 +57,8 @@ def smoke(project_prefix, with_ollama):
             assert code == 200
             token = auth["token"]
             states = request(base, "/api/status")[1]
-            assert states["agent"] == "ok" and states["calendar"] == "blocked", states
+            assert states["agent"] == "ok" and states["calendar"] == "ok", states
+            assert states["events"] == "volatile", states
             assert all(states[name] == "blocked" for name in ("imap", "smtp", "gmail", "telegram"))
             # Test-only input into both volumes from one helper in the same Linux engine.
             fixture = (
@@ -69,6 +70,15 @@ def smoke(project_prefix, with_ollama):
                 "unixepoch()+3600,unixepoch()+7200,'')\");c.commit()"
             )
             run("--profile", "tools", "run", "--rm", "-T", "--entrypoint", "python", "snapshot", "-c", fixture)
+            # Unassigned historical event must NOT leak to the owner's calendar!
+            code, initial_cal = request(base, "/api/calendar", token)
+            assert code == 200 and initial_cal["events"] == [], initial_cal
+            code, scoped_ev = request(base, "/api/calendar/events", token, {
+                "title": "Compose Owned Event",
+                "start": "2026-10-28 14:00",
+                "end": "2026-10-28 15:00",
+            })
+            assert code == 201 and scoped_ev["event"]["id"]
             before = request(base, f"/api/emails/{UID}", token)[1]
             code, acc = request(base, "/api/accounts", token, {
                 "provider": "imap",
@@ -101,10 +111,12 @@ def smoke(project_prefix, with_ollama):
             assert request(base, f"/api/emails/{UID}", token)[1] == before
             assert request(base, f"/api/accounts/{acc['id']}", token)[1]["has_imap_password"] is True
             assert request(base, "/api/settings", token)[1]["timezone"] == "UTC"
-            assert request(base, "/api/calendar", token)[0] == 503
-            assert request(base, "/api/events", token)[0] == 503
+            code, cal_after = request(base, "/api/calendar?from=2026-10-28&to=2026-10-29", token)
+            assert code == 200 and len(cal_after["events"]) == 1 and cal_after["events"][0]["title"] == "Compose Owned Event"
+            code, ev_after = request(base, "/api/events", token)
+            assert code == 200 and ev_after["durable"] is False and ev_after["schema_version"] == 1
             calendar_check = ("import sqlite3; c=sqlite3.connect('/source/calendar/calendar.db'); "
-                              "assert c.execute(\"SELECT title FROM events WHERE id='compose-fixture'\").fetchone() == ('Compose event',)")
+                              "assert c.execute(\"SELECT title, owner_id FROM events WHERE id='compose-fixture'\").fetchone() == ('Compose event', None)")
             run("--profile", "tools", "run", "--rm", "-T", "--entrypoint", "python", "snapshot", "-c", calendar_check)
             run("--profile", "tools", "run", "--rm", "-T", "snapshot", "backup",
                 "--core", "/source/core/secretary.db", "--calendar", "/source/calendar/calendar.db",

@@ -17,6 +17,10 @@ class FakeGateway {
   final sendTokens = <String>[];
   bool failSend = false;
   bool staleSendToken = false;
+  bool coreUnavailable = false;
+  bool failLogout = false;
+  bool failCalendar = false;
+  bool loggedOutOnServer = false;
 
   // Лента событий: запрос «что нового?» висит, пока тест не вызовет push — как настоящий long polling
   final _events = <Map<String, dynamic>>[];
@@ -74,14 +78,25 @@ class FakeGateway {
     requests.add('${req.method} $path');
     hosts.add('${req.url.host}:${req.url.port}');
 
+    if (coreUnavailable) {
+      throw http.ClientException('Connection refused');
+    }
+
     if (path == '/api/login') {
       final b = jsonDecode(req.body);
       return b['password'] == 'secret-password'
           ? _json({'token': 'tok', 'login': 'daniyal', 'expires_at': ''})
           : _json({'error': 'неверный логин или пароль'}, 401);
     }
-    if (req.headers['Authorization'] != 'Bearer tok') {
+    if (req.headers['Authorization'] != 'Bearer tok' || loggedOutOnServer) {
       return _json({'error': 'нужно войти'}, 401);
+    }
+    if (path == '/api/logout') {
+      if (failLogout) {
+        return _json({'error': 'не удалось завершить сессию'}, 500);
+      }
+      loggedOutOnServer = true;
+      return http.Response('', 204);
     }
     if (path == '/api/me') return _json({'login': 'daniyal'});
     if (path == '/api/events') {
@@ -154,6 +169,14 @@ class FakeGateway {
           e['status'] = failSend ? 'sending' : 'sent';
         case 'not_spam':
           e['status'] = 'pending';
+        case 'calendar':
+          if (failCalendar) {
+            return _json({
+              'error': 'конфликт времени с существующими событиями календаря',
+              'code': 'calendar_conflict',
+            }, 409);
+          }
+          e['calendar_event_id'] = 'cal-evt-1';
       }
       return _json(e, m[2] == null || m[2] == 'draft' ? 200 : 202);
     }
@@ -507,6 +530,112 @@ void main() {
     expect(gw.emails[7]!['draft'], 'Правка второго клиента');
     expect(gw.requests, isNot(contains('GET /api/emails/7/preview')));
     expect(gw.sendTokens, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets(
+    'временная недоступность Core сохраняет локальную сессию и восстанавливается',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+      final gw = FakeGateway()..coreUnavailable = true;
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      // Сессия НЕ удалена из-за сетевого сбоя, показан экран недоступности
+      expect(find.text('Сервер временно недоступен'), findsOneWidget);
+      expect(find.text('Войти'), findsNothing);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('session_token'), 'tok');
+      expect(api.token, 'tok');
+
+      // Core вернулся — повторное подключение открывает входящие без повторного входа
+      gw.coreUnavailable = false;
+      await tester.tap(find.text('Повторить подключение'));
+      await tester.pumpAndSettle();
+      expect(find.text('Входящие'), findsOneWidget);
+      expect(find.text('Кино'), findsOneWidget);
+    },
+  );
+
+  testWidgets('ошибка серверного logout не удаляет сессию и не скрывает сбой', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..failLogout = true;
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+    await tester.pumpWidget(SecretaryApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Нажимаем выход и подтверждаем
+    await tester.tap(find.byIcon(Icons.logout));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Выйти'));
+    await tester.pumpAndSettle();
+
+    // Сервер вернул 500 — локальная сессия сохранена, показан диалог о неподтверждённом выходе
+    expect(find.text('Выход не подтверждён сервером'), findsOneWidget);
+    expect(find.textContaining('оставаться активной'), findsOneWidget);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('session_token'), 'tok');
+    expect(api.token, 'tok');
+
+    // Сервер починился — повторный выход подтверждён и очищает локальную сессию
+    gw.failLogout = false;
+    await tester.tap(find.widgetWithText(FilledButton, 'Повторить выход'));
+    await tester.pumpAndSettle();
+    expect(find.text('Войти'), findsOneWidget);
+    expect(prefs.getString('session_token'), isNull);
+    expect(api.token, isNull);
+    expect(gw.loggedOutOnServer, isTrue);
+  });
+
+  test('таймаут HTTP-запроса классифицируется как временный сетевой сбой', () async {
+    final stalled = MockClient((_) => Completer<http.Response>().future);
+    final api = ApiClient(
+      httpClient: stalled,
+      baseUrl: 'http://gw',
+      requestTimeout: const Duration(milliseconds: 50),
+    )..token = 'tok';
+
+    await expectLater(
+      api.me(),
+      throwsA(
+        isA<ApiException>()
+            .having((e) => e.kind, 'kind', ApiErrorKind.timeout)
+            .having((e) => e.isTransientNetwork, 'isTransientNetwork', isTrue)
+            .having((e) => e.isUnauthorized, 'isUnauthorized', isFalse),
+      ),
+    );
+    expect(api.token, 'tok');
+  });
+
+  testWidgets('ошибка добавления в календарь не показывает ложный успех', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..failCalendar = true;
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Давай в 15:00'
+      ..['meeting_title'] = 'Кино'
+      ..['meeting_start'] = '2026-11-17 15:00'
+      ..['meeting_end'] = '2026-11-17 16:00';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('В календарь'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('конфликт времени'), findsOneWidget);
+    expect(find.text('Добавлено в календарь'), findsNothing);
+    expect(find.text('✅ Уже в календаре'), findsNothing);
     await tester.pump(const Duration(seconds: 5));
   });
 }

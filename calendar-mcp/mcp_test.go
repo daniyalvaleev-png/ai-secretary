@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,44 +17,109 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type bearer struct{ key string }
+type signedTransport struct {
+	key        string
+	issuer     string
+	ownerID    int64
+	scopes     []string
+	timezone   string
+	language   string
+	sessionRef string
+	now        func() time.Time
+}
 
-func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+func (s signedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	r.Header.Set("Authorization", "Bearer "+b.key)
+	var bodyBytes []byte
+	if r.Body != nil {
+		var err error
+		bodyBytes, err = io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+	sum := sha256.Sum256(bodyBytes)
+	nonceRaw := make([]byte, 16)
+	_, _ = rand.Read(nonceRaw)
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().Unix()
+	issuer := s.issuer
+	if issuer == "" {
+		issuer = "core"
+	}
+	header, err := signServiceClaims(s.key, ServiceClaims{
+		Version:    serviceTokenVersion,
+		Issuer:     issuer,
+		OwnerID:    s.ownerID,
+		Scopes:     s.scopes,
+		IssuedAt:   now,
+		ExpiresAt:  now + 60,
+		Nonce:      hex.EncodeToString(nonceRaw),
+		SessionRef: s.sessionRef,
+		Timezone:   s.timezone,
+		Language:   s.language,
+		Method:     r.Method,
+		Path:       canonicalRequestPath(r.URL.Path),
+		BodySHA256: hex.EncodeToString(sum[:]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Authorization", header)
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// Полный цикл, как у агента: HTTP-сервер с ключом → MCP-клиент → вызовы инструментов
+// Полный цикл, как у Core: HTTP-сервер с подписанной межсервисной авторизацией → MCP-клиент → вызовы инструментов
 func TestMCPOverHTTP(t *testing.T) {
 	cal, loc := newTestCalendar(t)
-	testMCPOverHTTP(t, cal, loc)
+	testMCPOverHTTP(t, cal, cal.NonceStore(), loc)
 }
 
 // Те же инструменты поверх Google: tools.go ничего не знает о том, какой календарь внутри
 func TestMCPOverGoogle(t *testing.T) {
 	cal, _ := newFakeGoogle(t)
-	testMCPOverHTTP(t, cal, cal.Loc)
+	testMCPOverHTTP(t, &singleOwnerAdapter{cal: cal, ownerID: 1}, NewMemoryNonceStore(), cal.Loc)
 }
 
-func testMCPOverHTTP(t *testing.T, cal Calendar, loc *time.Location) {
+func testMCPOverHTTP(t *testing.T, cal ScopedCalendar, nonces NonceStore, loc *time.Location) {
 	ctx := context.Background()
 
 	server := newMCPServer(cal, loc)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	srv := httptest.NewServer(requireAPIKey("secret", handler))
+	auth := &ServiceAuthenticator{
+		CoreKey:    "secret",
+		DefaultLoc: loc,
+		Nonces:     nonces,
+	}
+	srv := httptest.NewServer(auth.Middleware(handler))
 	defer srv.Close()
 
-	// Без ключа — 401
+	// Без подписи или со статическим Bearer — 401
 	resp, _ := http.Post(srv.URL, "application/json", strings.NewReader(`{}`))
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatal("без ключа ожидали 401, получили", resp.StatusCode)
 	}
+	req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatal("статический Bearer должен отклоняться с 401, получили", resp.StatusCode)
+	}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   srv.URL,
-		HTTPClient: &http.Client{Transport: bearer{"secret"}},
+		Endpoint: srv.URL,
+		HTTPClient: &http.Client{Transport: signedTransport{
+			key:      "secret",
+			ownerID:  1,
+			scopes:   []string{ScopeCalendarRead, ScopeCalendarWrite, ScopeCalendarDelete},
+			timezone: loc.String(),
+			language: "ru",
+		}},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -65,8 +135,8 @@ func testMCPOverHTTP(t *testing.T, cal Calendar, loc *time.Location) {
 		names = append(names, tool.Name)
 	}
 	t.Log("инструменты:", names)
-	if len(names) != 5 {
-		t.Fatal("ожидали 5 инструментов")
+	if len(names) != 9 {
+		t.Fatalf("ожидали 9 инструментов, получили %d: %v", len(names), names)
 	}
 
 	call := func(name string, args map[string]any) (map[string]any, bool) {
@@ -77,7 +147,7 @@ func testMCPOverHTTP(t *testing.T, cal Calendar, loc *time.Location) {
 		}
 		text := res.Content[0].(*mcp.TextContent).Text
 		var out map[string]any
-		json.Unmarshal([]byte(text), &out)
+		_ = json.Unmarshal([]byte(text), &out)
 		t.Logf("%s(%v) → isError=%v %s", name, args, res.IsError, text)
 		return out, res.IsError
 	}
@@ -111,7 +181,7 @@ func testMCPOverHTTP(t *testing.T, cal Calendar, loc *time.Location) {
 		t.Fatal("to-датой должен включаться весь день:", events)
 	}
 
-	// Ошибки модели должны возвращаться ей текстом, а не ронять сервер
+	// Ошибки валидации должны возвращаться как isError, а не ронять сервер
 	if _, isErr := call("create_event", map[string]any{"title": "x", "start": "послезавтра в 2"}); !isErr {
 		t.Fatal("кривое время должно быть isError")
 	}
