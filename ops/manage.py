@@ -235,6 +235,12 @@ def main():
     for name in ("doctor", "setup", "build", "build-web", "start", "stop", "status", "supervise", "owner", "reset-password"):
         commands.add_parser(name)
     commands.add_parser("test").add_argument("--race", action="store_true")
+    verify = commands.add_parser("verify-isolation")
+    verify.add_argument("--race", action="store_true")
+    verify.add_argument("--docker", action="store_true")
+    verify.add_argument("--smoke", action="store_true")
+    verify.add_argument("--with-ollama", action="store_true")
+    verify.add_argument("--full", action="store_true")
     commands.add_parser("logs").add_argument("--tail", type=int, default=35)
     commands.add_parser("init").add_argument("owner")
     backup = commands.add_parser("backup")
@@ -315,6 +321,12 @@ def main():
                  args.snapshot / "calendar/calendar.db", args.instance)
     elif action == "test":
         test(args)
+    elif action == "verify-isolation":
+        import verify_isolation
+        if args.full:
+            verify_isolation.verify_all(with_race=True, with_docker=True, with_smoke=True, with_ollama=True)
+        else:
+            verify_isolation.verify_all(with_race=args.race, with_docker=args.docker, with_smoke=args.smoke, with_ollama=args.with_ollama)
 
 
 if __name__ == "__main__":

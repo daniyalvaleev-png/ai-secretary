@@ -142,10 +142,16 @@ func (s mailStore) get(ctx context.Context, id int64) (scopedMessage, error) {
 }
 
 func (s mailStore) list(ctx context.Context, accountID int64, status, query string, limit int) ([]scopedMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+scopedMessageColumns+` FROM messages
+	qLower := strings.ToLower(strings.TrimSpace(query))
+	sqlQuery := `SELECT ` + scopedMessageColumns + ` FROM messages
    WHERE owner_id=? AND deleted_at IS NULL AND (?=0 OR account_id=?) AND (?='' OR status=?)
-    AND (?='' OR instr(lower(subject),lower(?))>0 OR instr(lower(from_addr),lower(?))>0 OR instr(lower(body),lower(?))>0)
-   ORDER BY received_at DESC,id DESC LIMIT ?`, s.ownerID, accountID, accountID, status, status, query, query, query, query, limit)
+   ORDER BY received_at DESC,id DESC`
+	args := []any{s.ownerID, accountID, accountID, status, status}
+	if qLower == "" {
+		sqlQuery += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +162,17 @@ func (s mailStore) list(ctx context.Context, accountID int64, status, query stri
 		if err != nil {
 			return nil, err
 		}
+		// SQLite lower() is ASCII-only; apply Unicode case-insensitive search in Go.
+		if qLower != "" &&
+			!strings.Contains(strings.ToLower(message.Subject), qLower) &&
+			!strings.Contains(strings.ToLower(message.From), qLower) &&
+			!strings.Contains(strings.ToLower(message.Body), qLower) {
+			continue
+		}
 		messages = append(messages, message)
+		if len(messages) >= limit {
+			break
+		}
 	}
 	return messages, rows.Err()
 }

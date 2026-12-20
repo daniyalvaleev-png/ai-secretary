@@ -162,6 +162,7 @@ func run() error {
 			return analyzeEmailContext(ctx, cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
 		}
 		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, analyzer)
+		app.SyncService.events = app.ScopedEvents
 		app.ConnectionTester = newRealConnectionTester()
 		state.set("imap", "enabled")
 		startScopedSyncLoop(ctx, app, cfg.Interval)

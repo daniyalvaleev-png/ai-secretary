@@ -967,14 +967,19 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 		writeActionError(w, fmt.Errorf("%w: не указаны параметры IMAP или SMTP", errInvalidAccount))
 		return
 	}
-	ctx, cancelSession := sessionOperationContext(ctx, bearerToken(r), store.ownerID)
+	token := bearerToken(r)
+	opCtx, cancelSession := sessionOperationContext(ctx, token, store.ownerID)
 	defer cancelSession()
-	if ctx.Err() != nil {
+	if opCtx.Err() != nil {
 		writeError(w, http.StatusUnauthorized, "сессия недействительна")
 		return
 	}
-	creds, err := api.loadAccountCredentials(ctx, store.ownerID, account.ID)
+	creds, err := api.loadAccountCredentials(opCtx, store.ownerID, account.ID)
 	if err != nil {
+		if opCtx.Err() != nil && r.Context().Err() == nil {
+			writeError(w, http.StatusUnauthorized, "сессия недействительна")
+			return
+		}
 		writeActionError(w, err)
 		return
 	}
@@ -986,7 +991,11 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 			res.IMAP.Code = "missing_credentials"
 			res.IMAP.Message = "не задан пароль IMAP"
 			res.OK = false
-		} else if err := api.app.ConnectionTester.TestIMAP(ctx, account, creds.IMAPPassword); err != nil {
+		} else if err := api.app.ConnectionTester.TestIMAP(opCtx, account, creds.IMAPPassword); err != nil {
+			if opCtx.Err() != nil && r.Context().Err() == nil {
+				writeError(w, http.StatusUnauthorized, "сессия недействительна")
+				return
+			}
 			code, msg := classifySafeMailError(err)
 			res.IMAP.OK = false
 			res.IMAP.Code = code
@@ -1006,7 +1015,11 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 			res.SMTP.Code = "missing_credentials"
 			res.SMTP.Message = "не задан пароль SMTP"
 			res.OK = false
-		} else if err := api.app.ConnectionTester.TestSMTP(ctx, account, smtpPass); err != nil {
+		} else if err := api.app.ConnectionTester.TestSMTP(opCtx, account, smtpPass); err != nil {
+			if opCtx.Err() != nil && r.Context().Err() == nil {
+				writeError(w, http.StatusUnauthorized, "сессия недействительна")
+				return
+			}
 			code, msg := classifySafeMailError(err)
 			res.SMTP.OK = false
 			res.SMTP.Code = code
@@ -1016,6 +1029,10 @@ func (api *mailAPI) testAccountConnection(w http.ResponseWriter, r *http.Request
 			res.SMTP.OK = true
 			res.SMTP.Message = "подключение SMTP подтверждено"
 		}
+	}
+	if u, valid := userBySession(token); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1040,17 +1057,16 @@ func (api *mailAPI) triggerAccountSync(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, ErrNotConfigured{"синхронизация почтовых аккаунтов"})
 		return
 	}
-	ctx, cancelSession := sessionOperationContext(ctx, bearerToken(r), store.ownerID)
+	token := bearerToken(r)
+	opCtx, cancelSession := sessionOperationContext(ctx, token, store.ownerID)
 	defer cancelSession()
-	if ctx.Err() != nil {
+	if opCtx.Err() != nil {
 		writeError(w, http.StatusUnauthorized, "сессия недействительна")
 		return
 	}
-	if err = api.app.SyncService.SyncAccount(ctx, store.ownerID, account.ID); err != nil {
-		// SyncAccount already records safe error status in mail_account_sync_state.
-		updated, loadErr := store.account(ctx, id)
-		if loadErr != nil {
-			writeActionError(w, loadErr)
+	if err = api.app.SyncService.SyncAccount(opCtx, store.ownerID, account.ID); err != nil {
+		if opCtx.Err() != nil && r.Context().Err() == nil {
+			writeError(w, http.StatusUnauthorized, "сессия недействительна")
 			return
 		}
 		if errors.Is(err, errBlockedMailHost) || errors.Is(err, errInvalidMailHost) || errors.Is(err, errAccountConflict) {
@@ -1062,10 +1078,20 @@ func (api *mailAPI) triggerAccountSync(w http.ResponseWriter, r *http.Request) {
 			writeActionError(w, err)
 			return
 		}
+		// SyncAccount already records safe error status in mail_account_sync_state.
+		updated, loadErr := store.account(r.Context(), id)
+		if loadErr != nil {
+			writeActionError(w, loadErr)
+			return
+		}
 		writeJSON(w, http.StatusOK, updated.Sync)
 		return
 	}
-	updated, err := store.account(ctx, id)
+	if u, valid := userBySession(token); !valid || u.ID != store.ownerID {
+		writeError(w, http.StatusUnauthorized, "сессия недействительна")
+		return
+	}
+	updated, err := store.account(r.Context(), id)
 	if err != nil {
 		writeActionError(w, err)
 		return

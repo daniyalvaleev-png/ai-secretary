@@ -273,10 +273,15 @@ func (c *CalendarClient) callScopedTool(ctx context.Context, caller calendarCall
 	lastStatus.Store(0)
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
-		if st := lastStatus.Load(); st == http.StatusUnauthorized || st == http.StatusForbidden {
+		st := lastStatus.Load()
+		if st == http.StatusUnauthorized || st == http.StatusForbidden {
 			return errCalendarAuthFailed
 		}
-		if isWrite && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "EOF")) {
+		// Once the MCP session is connected and a write call is in flight, any transport drop
+		// (EOF, connection reset, forcibly closed, broken pipe, timeout, cancellation) or 5xx
+		// other than pre-execution 503 leaves the calendar write outcome uncertain.
+		if isWrite && (st == 0 || (st >= 500 && st != http.StatusServiceUnavailable) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return CalendarToolError{Code: "calendar_outcome_unknown", Message: "исход операции календаря неизвестен", Uncertain: true}
 		}
 		return fmt.Errorf("%w", errCalendarUnavailable)

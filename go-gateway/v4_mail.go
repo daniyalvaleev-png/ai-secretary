@@ -33,19 +33,55 @@ func migrateScopedMail(ctx context.Context, tx *sql.Tx, _ string) error {
 	return nil
 }
 
+// recoverScopedMail atomically reconciles any in-flight drafting, sending, calendar write,
+// or account sync states left behind by an abrupt Core crash/restart.
+// When ownerLogin is non-empty, recovery is strictly scoped to that owner; when empty
+// (multi-owner mode), all owners' crashed in-flight operations are reconciled atomically.
 func recoverScopedMail(ctx context.Context, db *sql.DB, ownerLogin string) error {
-	if _, err := db.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
-   ELSE 'send_unknown' END, revision=revision+1
-   WHERE owner_id=(SELECT id FROM users WHERE login=?)
-     AND deleted_at IS NULL AND status IN ('drafting','sending')`, ownerLogin); err != nil {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
-   WHERE owner_id=(SELECT id FROM users WHERE login=?)
-     AND deleted_at IS NULL AND calendar_status='adding'`, ownerLogin); err != nil {
-		return err
+	defer tx.Rollback()
+
+	if ownerLogin != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
+			ELSE 'send_unknown' END, revision=revision+1
+			WHERE owner_id=(SELECT id FROM users WHERE login=?)
+			  AND deleted_at IS NULL AND status IN ('drafting','sending')`, ownerLogin); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
+			WHERE owner_id=(SELECT id FROM users WHERE login=?)
+			  AND deleted_at IS NULL AND calendar_status='adding'`, ownerLogin); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
+			WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='adding'`, ownerLogin); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET status='idle'
+			WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='syncing'`, ownerLogin); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
+			ELSE 'send_unknown' END, revision=revision+1
+			WHERE deleted_at IS NULL AND status IN ('drafting','sending')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
+			WHERE deleted_at IS NULL AND calendar_status='adding'`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
+			WHERE status='adding'`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET status='idle'
+			WHERE status='syncing'`); err != nil {
+			return err
+		}
 	}
-	_, err := db.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
-   WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='adding'`, ownerLogin)
-	return err
+	return tx.Commit()
 }

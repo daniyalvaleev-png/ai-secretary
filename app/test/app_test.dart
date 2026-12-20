@@ -700,4 +700,132 @@ void main() {
     expect(api.token, isNull);
     expect(unauthorizedCallbacks, 0);
   });
+
+  testWidgets(
+    'переключение пользователей очищает письма и календарь предыдущего владельца',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      var activeUser = 'alice';
+      final client = MockClient((req) async {
+        final path = req.url.path;
+        if (path == '/api/login') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          activeUser = body['login'] as String;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'token': 'tok-$activeUser',
+                'login': activeUser,
+                'expires_at': '',
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        final auth = req.headers['Authorization'] ?? '';
+        if (path == '/api/logout') {
+          return http.Response('', 204);
+        }
+        if (path == '/api/me') {
+          final user = auth.replaceFirst('Bearer tok-', '');
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'login': user})),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/events') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'events': [], 'last_id': 0})),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/emails') {
+          final isAlice = auth == 'Bearer tok-alice';
+          final list = [
+            {
+              'uid': isAlice ? 101 : 202,
+              'id': isAlice ? 101 : 202,
+              'account_id': isAlice ? 1 : 2,
+              'revision': 1,
+              'from': isAlice ? 'a@example.invalid' : 'b@example.invalid',
+              'subject': isAlice ? 'Секрет Алисы' : 'Секрет Боба',
+              'body': isAlice ? 'Только для Алисы' : 'Только для Боба',
+              'received_at': '2026-11-16T10:00:00+03:00',
+              'urgency': 'высокая',
+              'suggested_action': '',
+              'status': 'pending',
+              'draft': '',
+              'suspicious': false,
+              'suspicion_reason': '',
+              'meeting_title': '',
+              'meeting_start': '',
+              'meeting_end': '',
+              'calendar_note': '',
+              'calendar_event_id': '',
+            },
+          ];
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(list)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/calendar') {
+          final isAlice = auth == 'Bearer tok-alice';
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'events': [
+                  {
+                    'id': isAlice ? 'ev-a' : 'ev-b',
+                    'title': isAlice ? 'Встреча Алисы' : 'Встреча Боба',
+                    'start': '2026-11-17 10:00',
+                    'end': '2026-11-17 11:00',
+                    'weekday': 'вторник',
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('', 404);
+      });
+
+      final api = ApiClient(httpClient: client, baseUrl: 'http://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      // Вход как Alice -> видит только письмо Алисы
+      await tester.enterText(find.byType(TextField).at(0), 'alice');
+      await tester.enterText(find.byType(TextField).at(1), 'secret-password');
+      await tester.tap(find.text('Войти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Секрет Алисы'), findsOneWidget);
+      expect(find.text('Секрет Боба'), findsNothing);
+
+      // Выход Alice -> вход Bob -> видит только письмо и календарь Боба
+      await tester.tap(find.byIcon(Icons.logout));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Выйти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Войти'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField).at(0), 'bob');
+      await tester.enterText(find.byType(TextField).at(1), 'secret-password');
+      await tester.tap(find.text('Войти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Секрет Боба'), findsOneWidget);
+      expect(find.text('Секрет Алисы'), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.calendar_month_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('Встреча Боба'), findsOneWidget);
+      expect(find.text('Встреча Алисы'), findsNothing);
+    },
+  );
 }

@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-os.environ.setdefault("AGENT_API_KEY", "test-agent-key-review-v034")
+os.environ.setdefault("AGENT_API_KEY", "test-key")
 
 from graph import check_draft  # noqa: E402
 from meeting import Extracted, meeting_from_extracted  # noqa: E402

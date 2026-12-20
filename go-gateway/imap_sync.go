@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/mail"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ type MailSyncService struct {
 	secrets  *secretBox
 	fetcher  MailboxFetcher
 	analyzer MailAnalyzer
+	events   *ScopedEventHub
 	guardCfg GuardConfig
 	now      func() time.Time
 
@@ -306,7 +308,7 @@ func (s *MailSyncService) persistFetchedMessage(
 		suspicionReason = v.Reason
 	}
 
-	if _, err = tx.ExecContext(ctx, `INSERT INTO messages(
+	res, err := tx.ExecContext(ctx, `INSERT INTO messages(
 		owner_id, account_id, folder, uidvalidity, uid,
 		from_addr, subject, body, received_at,
 		status, draft, urgency, requires_confirmation, suggested_action,
@@ -316,9 +318,12 @@ func (s *MailSyncService) persistFetchedMessage(
 		ownerID, accountID, folder, uidvalidity, msg.UID,
 		msg.From, subject, body, receivedAt.UTC().Unix(),
 		status, "", urgency, 0, suggestedAction,
-		suspicious, suspicionReason, analysisStatus, ""); err != nil {
+		suspicious, suspicionReason, analysisStatus, "")
+	if err != nil {
 		return err
 	}
+	insertedRows, _ := res.RowsAffected()
+	insertedID, _ := res.LastInsertId()
 
 	if _, err = tx.ExecContext(ctx, `INSERT INTO mail_receipts(owner_id,account_id,folder,uidvalidity,uid)
 		VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
@@ -326,7 +331,23 @@ func (s *MailSyncService) persistFetchedMessage(
 		return err
 	}
 
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if insertedRows == 1 && insertedID > 0 && s.events != nil {
+		_, _ = s.events.Publish(context.Background(), ScopedEvent{
+			Type:          "message.received",
+			OwnerID:       ownerID,
+			AccountID:     accountID,
+			AggregateType: "message",
+			AggregateID:   strconv.FormatInt(insertedID, 10),
+			UID:           insertedID,
+			Revision:      1,
+			Status:        status,
+			Important:     status == "pending",
+		})
+	}
+	return nil
 }
 
 func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, accountID int64, limit int) {
