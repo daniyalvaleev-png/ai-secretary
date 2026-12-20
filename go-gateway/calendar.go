@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -136,7 +137,7 @@ type ScopedCalendarService interface {
 	GetScopedEvent(ctx context.Context, caller calendarCaller, id, timezone string) (calendarEvent, error)
 	SearchScopedEvents(ctx context.Context, caller calendarCaller, query, from, to, timezone string) (calendarListResult, error)
 	CheckScopedConflicts(ctx context.Context, caller calendarCaller, start, end string, durationMin int, excludeID, timezone string) (calendarConflictsResult, error)
-	FindScopedFreeSlots(ctx context.Context, caller calendarCaller, date string, durationMin, workStart, workEnd int, timezone string) (calendarFreeSlotsResult, error)
+	FindScopedFreeSlots(ctx context.Context, caller calendarCaller, date string, durationMin int, workStart, workEnd *int, timezone string) (calendarFreeSlotsResult, error)
 	CreateScopedEvent(ctx context.Context, caller calendarCaller, p calendarCreateParams) (createdEvent, error)
 	UpdateScopedEvent(ctx context.Context, caller calendarCaller, id string, p calendarUpdateParams) (createdEvent, error)
 	DeleteScopedEvent(ctx context.Context, caller calendarCaller, id string) error
@@ -163,10 +164,11 @@ var (
 )
 
 type signedCalendarTransport struct {
-	base   http.RoundTripper
-	apiKey string
-	caller calendarCaller
-	scopes []string
+	base       http.RoundTripper
+	apiKey     string
+	caller     calendarCaller
+	scopes     []string
+	lastStatus *atomic.Int32
 }
 
 func (t signedCalendarTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -219,7 +221,11 @@ func (t signedCalendarTransport) RoundTrip(r *http.Request) (*http.Response, err
 	if rt == nil {
 		rt = http.DefaultTransport
 	}
-	return rt.RoundTrip(r)
+	resp, err := rt.RoundTrip(r)
+	if resp != nil && t.lastStatus != nil {
+		t.lastStatus.Store(int32(resp.StatusCode))
+	}
+	return resp, err
 }
 
 func (c *CalendarClient) callScopedTool(ctx context.Context, caller calendarCaller, scopes []string, name string, args map[string]any, out any, isWrite bool) error {
@@ -236,12 +242,14 @@ func (c *CalendarClient) callScopedTool(ctx context.Context, caller calendarCall
 	if c.HTTPClient != nil {
 		baseRT = c.HTTPClient.Transport
 	}
+	var lastStatus atomic.Int32
 	httpClient := &http.Client{
 		Transport: signedCalendarTransport{
-			base:   baseRT,
-			apiKey: c.APIKey,
-			caller: caller,
-			scopes: scopes,
+			base:       baseRT,
+			apiKey:     c.APIKey,
+			caller:     caller,
+			scopes:     scopes,
+			lastStatus: &lastStatus,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -255,20 +263,21 @@ func (c *CalendarClient) callScopedTool(ctx context.Context, caller calendarCall
 		MaxRetries: -1,
 	}, nil)
 	if err != nil {
-		if strings.Contains(err.Error(), "Unauthorized") || strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "403") {
+		if st := lastStatus.Load(); st == http.StatusUnauthorized || st == http.StatusForbidden {
 			return errCalendarAuthFailed
 		}
 		return fmt.Errorf("%w", errCalendarUnavailable)
 	}
 	defer session.Close()
 
+	lastStatus.Store(0)
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
+		if st := lastStatus.Load(); st == http.StatusUnauthorized || st == http.StatusForbidden {
+			return errCalendarAuthFailed
+		}
 		if isWrite && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "EOF")) {
 			return CalendarToolError{Code: "calendar_outcome_unknown", Message: "исход операции календаря неизвестен", Uncertain: true}
-		}
-		if strings.Contains(err.Error(), "Unauthorized") || strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "403") {
-			return errCalendarAuthFailed
 		}
 		return fmt.Errorf("%w", errCalendarUnavailable)
 	}
@@ -361,16 +370,16 @@ func (c *CalendarClient) CheckScopedConflicts(ctx context.Context, caller calend
 	return out, err
 }
 
-func (c *CalendarClient) FindScopedFreeSlots(ctx context.Context, caller calendarCaller, date string, durationMin, workStart, workEnd int, timezone string) (calendarFreeSlotsResult, error) {
+func (c *CalendarClient) FindScopedFreeSlots(ctx context.Context, caller calendarCaller, date string, durationMin int, workStart, workEnd *int, timezone string) (calendarFreeSlotsResult, error) {
 	args := map[string]any{"date": date}
 	if durationMin > 0 {
 		args["duration_minutes"] = durationMin
 	}
-	if workStart > 0 {
-		args["work_start_hour"] = workStart
+	if workStart != nil {
+		args["work_start_hour"] = *workStart
 	}
-	if workEnd > 0 {
-		args["work_end_hour"] = workEnd
+	if workEnd != nil {
+		args["work_end_hour"] = *workEnd
 	}
 	if timezone != "" {
 		args["timezone"] = timezone

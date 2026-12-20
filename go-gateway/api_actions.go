@@ -227,21 +227,35 @@ func (api *mailAPI) draft(from ...string) messageAction {
 			writeActionError(w, err)
 			return
 		}
-		sessionHash := hashToken(bearerToken(r))
+		token := bearerToken(r)
+		sessionHash := hashToken(token)
 		if len(sessionHash) > 16 {
 			sessionHash = sessionHash[:16]
 		}
 		api.app.background(func() {
-			result, err := requestScopedDraft(api.app.AgentURL, api.app.AgentKey, claimed, settings)
+			parent := api.app.RuntimeContext
+			if parent == nil {
+				parent = context.Background()
+			}
+			opCtx, stopSession := sessionOperationContext(parent, token, store.ownerID)
+			defer stopSession()
+
+			var result draftResponse
+			var err error
+			if opCtx.Err() != nil {
+				err = opCtx.Err()
+			} else {
+				result, err = requestScopedDraftCtx(opCtx, api.app.AgentURL, api.app.AgentKey, claimed, settings)
+			}
 			status, draft := "draft_failed", claimed.Draft
 			meetingTitle, meetingStart, meetingEnd, calendarNote := claimed.MeetingTitle, claimed.MeetingStart, claimed.MeetingEnd, claimed.CalendarNote
-			if err == nil && result.UID == claimed.ID && result.Problems == "" && strings.TrimSpace(result.Draft) != "" && utf8.RuneCountInString(result.Draft) <= 5000 {
+			if err == nil && opCtx.Err() == nil && result.UID == claimed.ID && result.Problems == "" && strings.TrimSpace(result.Draft) != "" && utf8.RuneCountInString(result.Draft) <= 5000 {
 				status, draft = "draft_ready", result.Draft
 				if result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
 					meetingTitle = strings.TrimSpace(result.Meeting.Title)
 					meetingStart = strings.TrimSpace(result.Meeting.Start)
 					meetingEnd = strings.TrimSpace(result.Meeting.End)
-					calendarNote = api.checkMeetingAvailabilityNote(store.ownerID, sessionHash, settings, meetingStart, meetingEnd)
+					calendarNote = api.checkMeetingAvailabilityNote(opCtx, store.ownerID, sessionHash, settings, meetingStart, meetingEnd)
 				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -284,12 +298,12 @@ func (api *mailAPI) draft(from ...string) messageAction {
 
 // checkMeetingAvailabilityNote checks owner-scoped Calendar MCP availability from Core
 // (never from Agent) and produces a safe localized note without mutating the calendar.
-func (api *mailAPI) checkMeetingAvailabilityNote(ownerID int64, sessionRef string, settings userSettings, start, end string) string {
+func (api *mailAPI) checkMeetingAvailabilityNote(parent context.Context, ownerID int64, sessionRef string, settings userSettings, start, end string) string {
 	svc := api.calendarService()
-	if svc == nil {
+	if svc == nil || parent.Err() != nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	en := strings.HasPrefix(strings.ToLower(settings.Language), "en")
 	res, err := svc.CheckScopedConflicts(ctx, calendarCaller{

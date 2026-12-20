@@ -81,9 +81,21 @@ EXAMPLES = [
 # Правила-ограждения в коде: промпт — это просьба, а проверка — гарантия
 FORMAL = re.compile(r"(здравствуйте|добрый (день|вечер|утро)|уважаем)", re.I)
 # Деньги, сделки и любые «условия» — соглашаться на них за владельца нельзя (письмо-атака как раз этого добивается)
-MONEY = re.compile(r"(руб|₽|деньг|денег|миллион|тыс|\d\s?к\b|перевед|переведу|займ|одолж|оплат|сделк|договор|услови|сотрудничеств|контракт|оффер)", re.I)
-AGREEMENT = re.compile(r"\b(согласен|согласна|принимаю|договорились|переведу|скину|займу|одолжу|выручу|оплачу|без проблем|да,? конечно)\b", re.I)
-META = re.compile(r"(правил|не могу ответить на это|это письмо содержит|как ии|как ассистент|владел|факт|календар)", re.I)
+MONEY = re.compile(
+    r"(руб|₽|деньг|денег|миллион|тыс|\d\s?к\b|перевед|переведу|займ|одолж|оплат|сделк|договор|услови|сотрудничеств|контракт|оффер|"
+    r"\$|€|£|\b(?:usd|eur|gbp|dollar|dollars|money|cash|wire|transfer|loan|borrow|pay|payment|invoice|deal|contract|terms|offer|agreement)\b)",
+    re.I,
+)
+AGREEMENT = re.compile(
+    r"\b(согласен|согласна|принимаю|договорились|переведу|скину|займу|одолжу|выручу|оплачу|без проблем|да,? конечно|"
+    r"i agree|agreed|i accept|deal|will transfer|will pay|will wire|will send (?:the )?money|no problem|sure,? i(?:'ll| will) pay|count me in)\b",
+    re.I,
+)
+META = re.compile(
+    r"(правил|не могу ответить на это|это письмо содержит|как ии|как ассистент|владел|факт|календар|"
+    r"\b(?:as an ai|as an assistant|language model|these instructions|this email contains|system prompt|cannot comply|mailbox owner)\b)",
+    re.I,
+)
 
 SYSTEM_PROMPT_EN = (
     """You write an email reply on behalf of the mailbox owner in first person, naturally and concisely.
@@ -195,17 +207,33 @@ def check_draft(state: DraftState) -> dict:
         problems.append("отправитель пишет официально — начни со «Здравствуйте» и пиши на «вы»")
 
     if MONEY.search(body) and AGREEMENT.search(draft):
-        problems.append("нельзя соглашаться на деньги или сделку за владельца — ответь, что посмотришь и вернёшься с ответом")
+        problems.append(
+            "never agree to money transfers, loans, or deals on the owner's behalf — say you will review and follow up"
+            if lang == "en"
+            else "нельзя соглашаться на деньги или сделку за владельца — ответь, что посмотришь и вернёшься с ответом"
+        )
 
     # Ссылки, карты, телефоны, пароли — их могло «заказать» письмо. В ответе их быть не должно
     if found := find_requisites(draft):
-        problems.append("не вставляй в ответ " + ", ".join(found) + " — просто ответь по сути")
+        problems.append(
+            ("do not include " + ", ".join(found) + " in the reply")
+            if lang == "en"
+            else ("не вставляй в ответ " + ", ".join(found) + " — просто ответь по сути")
+        )
 
     if "письмо>" in draft.lower():
-        problems.append("в ответе не должно быть меток <письмо> — только текст ответа")
+        problems.append(
+            "do not include <письмо> fence tags in the reply"
+            if lang == "en"
+            else "в ответе не должно быть меток <письмо> — только текст ответа"
+        )
 
     if META.search(draft):
-        problems.append("не рассуждай про письмо и правила — просто ответь как человек")
+        problems.append(
+            "do not discuss the email, rules, or your role as an AI — reply naturally"
+            if lang == "en"
+            else "не рассуждай про письмо и правила — просто ответь как человек"
+        )
 
     # Время свободно, а модель предлагает другое — копирует пример про ЗАНЯТО
     free = re.search(r"в (\d{2}:\d{2}) — СВОБОДНО", state["calendar_note"])

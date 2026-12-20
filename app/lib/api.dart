@@ -243,8 +243,9 @@ class ApiClient {
     return data['login'] as String;
   }
 
-  Future<String> me() async =>
-      (await _send('GET', '/api/me'))['login'] as String;
+  Future<String> me({bool notifyUnauthorized = true}) async =>
+      (await _send('GET', '/api/me', notifyUnauthorized: notifyUnauthorized))['login']
+          as String;
 
   /// Отзывает сессию на сервере. Локальный токен очищается ТОЛЬКО если сервер
   /// подтвердил отзыв (204/200) или сообщил 401 (сессия уже недействительна).

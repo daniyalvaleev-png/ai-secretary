@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -45,10 +46,14 @@ type draftMeeting struct {
 // requestDraft просит Python-агента (LangGraph) написать черновик ответа.
 // apiKey — общий секрет AGENT_API_KEY: без него агент не отвечает никому, кроме шлюза.
 func requestDraft(agentURL, apiKey string, e StoredEmail) (draftResponse, error) {
-	return requestAgentDraft(agentURL, apiKey, "/draft", draftRequest{UID: int64(e.UID), Sender: e.From, Subject: e.Subject, Body: e.Body})
+	return requestAgentDraft(context.Background(), agentURL, apiKey, "/draft", draftRequest{UID: int64(e.UID), Sender: e.From, Subject: e.Subject, Body: e.Body})
 }
 
 func requestScopedDraft(agentURL, apiKey string, message scopedMessage, settings userSettings) (draftResponse, error) {
+	return requestScopedDraftCtx(context.Background(), agentURL, apiKey, message, settings)
+}
+
+func requestScopedDraftCtx(ctx context.Context, agentURL, apiKey string, message scopedMessage, settings userSettings) (draftResponse, error) {
 	tz := settings.Timezone
 	if tz == "" {
 		tz = "Europe/Moscow"
@@ -62,7 +67,7 @@ func requestScopedDraft(agentURL, apiKey string, message scopedMessage, settings
 	if lang == "" {
 		lang = "ru"
 	}
-	return requestAgentDraft(agentURL, apiKey, "/draft/scoped", draftRequest{
+	return requestAgentDraft(ctx, agentURL, apiKey, "/draft/scoped", draftRequest{
 		UID:           message.ID,
 		Sender:        message.From,
 		Subject:       message.Subject,
@@ -73,13 +78,13 @@ func requestScopedDraft(agentURL, apiKey string, message scopedMessage, settings
 	})
 }
 
-func requestAgentDraft(agentURL, apiKey, path string, input draftRequest) (draftResponse, error) {
+func requestAgentDraft(ctx context.Context, agentURL, apiKey, path string, input draftRequest) (draftResponse, error) {
 	body, err := json.Marshal(input)
 	if err != nil {
 		return draftResponse{}, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, agentURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agentURL+path, bytes.NewReader(body))
 	if err != nil {
 		return draftResponse{}, err
 	}

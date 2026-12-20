@@ -74,7 +74,7 @@ services:
       CALENDAR_TZ: ${CALENDAR_TZ:-Europe/Moscow}
       CALENDAR_GOOGLE_ID: ${CALENDAR_GOOGLE_ID:-primary}
     volumes: [calendar_data:/data]
-    networks: [calendar_internal, calendar_egress]
+    networks: [calendar_internal]
     healthcheck:
       test: [CMD, /probe, http://127.0.0.1:8095/readyz]
       interval: 5s
@@ -96,7 +96,6 @@ networks:
   calendar_internal:
     internal: true
   egress: {}
-  calendar_egress: {}
 volumes:
   core_data: {}
   calendar_data: {}

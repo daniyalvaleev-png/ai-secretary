@@ -292,13 +292,16 @@ func newSession(userID int64) (token string, expires time.Time, err error) {
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	expires = time.Now().Add(sessionTTL)
 
-	var authVersion int64
-	if err = db.QueryRow(`SELECT auth_version FROM users WHERE id = ?`, userID).Scan(&authVersion); err != nil {
+	res, err := db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, created_at, expires_at)
+		SELECT ?, id, auth_version, ?, ? FROM users WHERE id = ?`,
+		hashToken(token), time.Now().Unix(), expires.Unix(), userID)
+	if err != nil {
 		return "", time.Time{}, err
 	}
-	_, err = db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		hashToken(token), userID, authVersion, time.Now().Unix(), expires.Unix())
-	return token, expires, err
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", time.Time{}, sql.ErrNoRows
+	}
+	return token, expires, nil
 }
 
 func userBySession(token string) (User, bool) {

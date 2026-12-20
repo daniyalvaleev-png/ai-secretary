@@ -279,10 +279,18 @@ func newVerifiedMCPCalendarTestServer(t *testing.T, key string) (*verifiedMCPCal
 		}
 		delete(st.events, in.ID)
 		delete(st.ownerOf, in.ID)
+		for k, saved := range st.idempotency {
+			if saved.Event.ID == in.ID {
+				delete(st.idempotency, k)
+			}
+		}
 		return nil, map[string]any{"deleted": true}, nil
 	})
 
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st.mu.Lock()

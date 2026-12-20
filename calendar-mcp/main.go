@@ -81,7 +81,10 @@ func main() {
 	defer cancel()
 	watchStopFile(ctx, cancel)
 	server := newMCPServer(scoped, loc)
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 	auth := &ServiceAuthenticator{
 		CoreKey:    apiKey,
 		DefaultLoc: loc,

@@ -55,26 +55,66 @@ class _CalendarScreenState extends State<CalendarScreen> {
               )
             : const CircularProgressIndicator(),
       );
-    } else if (events.isEmpty) {
-      body = RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          children: const [
-            EmptyState(
-              icon: Icons.event_available,
-              title: 'На неделю вперёд событий нет',
-              subtitle: 'Неделя свободна — можно соглашаться на встречи',
-            ),
-          ],
-        ),
-      );
     } else {
-      body = RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-          children: _byDay(events),
-        ),
+      final list = events.isEmpty
+          ? RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                children: const [
+                  EmptyState(
+                    icon: Icons.event_available,
+                    title: 'На неделю вперёд событий нет',
+                    subtitle: 'Неделя свободна — можно соглашаться на встречи',
+                  ),
+                ],
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                children: _byDay(events),
+              ),
+            );
+      body = Column(
+        children: [
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Material(
+                color: Theme.of(context).colorScheme.errorContainer,
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_off,
+                        color: Theme.of(context).colorScheme.onErrorContainer,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _error!,
+                          style: TextStyle(
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _load,
+                        child: const Text('Повторить'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          Expanded(child: list),
+        ],
       );
     }
 

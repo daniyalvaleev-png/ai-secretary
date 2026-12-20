@@ -112,9 +112,27 @@ def meeting_from_extracted(ex: "Extracted", tz_name: str = "Europe/Moscow") -> "
     # Do not fabricate a meeting proposal for nonexistent/ambiguous DST wall-clock times.
     if check_local_datetime_in_tz(ex["date"], ex["time"], tz_name) is not None:
         return None
-    start = datetime.fromisoformat(f"{ex['date']} {ex['time']}")
-    end = start + timedelta(minutes=ex["duration"])
-    return Meeting(title=ex["title"], start=start.strftime("%Y-%m-%d %H:%M"), end=end.strftime("%Y-%m-%d %H:%M"))
+    start_naive = datetime.fromisoformat(f"{ex['date']} {ex['time']}")
+    try:
+        zone = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        end_naive = start_naive + timedelta(minutes=ex["duration"])
+        return Meeting(
+            title=ex["title"],
+            start=start_naive.strftime("%Y-%m-%d %H:%M"),
+            end=end_naive.strftime("%Y-%m-%d %H:%M"),
+        )
+    # Compute end via UTC so DST spring-forward/fall-back transitions preserve exact duration
+    # and never land in a nonexistent gap; emit RFC3339 when crossing a DST offset change.
+    start_tz = start_naive.replace(tzinfo=zone, fold=0)
+    end_tz = (start_tz.astimezone(timezone.utc) + timedelta(minutes=ex["duration"])).astimezone(zone)
+    if start_tz.utcoffset() != end_tz.utcoffset():
+        return Meeting(title=ex["title"], start=start_tz.isoformat(), end=end_tz.isoformat())
+    return Meeting(
+        title=ex["title"],
+        start=start_tz.strftime("%Y-%m-%d %H:%M"),
+        end=end_tz.strftime("%Y-%m-%d %H:%M"),
+    )
 
 MEETING_SCHEMA = {
     "type": "object",

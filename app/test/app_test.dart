@@ -21,6 +21,7 @@ class FakeGateway {
   bool failLogout = false;
   bool failCalendar = false;
   bool loggedOutOnServer = false;
+  final calendarEvents = <Map<String, dynamic>>[];
 
   // Лента событий: запрос «что нового?» висит, пока тест не вызовет push — как настоящий long polling
   final _events = <Map<String, dynamic>>[];
@@ -110,6 +111,7 @@ class FakeGateway {
         'last_id': _lastEventId,
       });
     }
+    if (path == '/api/calendar') return _json({'events': calendarEvents});
     if (path == '/api/emails') return _json(emails.values.toList());
 
     final m = RegExp(r'^/api/emails/(\d+)(?:/(\w+))?$').firstMatch(path);
@@ -637,5 +639,65 @@ void main() {
     expect(find.text('Добавлено в календарь'), findsNothing);
     expect(find.text('✅ Уже в календаре'), findsNothing);
     await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets(
+    'экран календаря показывает ошибку обновления после загрузки и восстанавливается',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+      final gw = FakeGateway();
+      gw.calendarEvents.add({
+        'id': 'ev-1',
+        'title': 'Созвон команды',
+        'start': '2026-11-17 15:00',
+        'end': '2026-11-17 16:00',
+        'weekday': 'вторник',
+      });
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.calendar_month_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('Созвон команды'), findsOneWidget);
+
+      // Core временно недоступен при обновлении календаря:
+      // ранее загруженные события сохраняются, а сверху появляется баннер ошибки.
+      gw.coreUnavailable = true;
+      await tester.tap(find.byIcon(Icons.refresh));
+      await tester.pumpAndSettle();
+      expect(find.text('Созвон команды'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off), findsOneWidget);
+      expect(find.text('Повторить'), findsOneWidget);
+
+      // Core вернулся — повторное обновление снимает баннер ошибки.
+      gw.coreUnavailable = false;
+      await tester.tap(find.text('Повторить'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.cloud_off), findsNothing);
+      expect(find.text('Созвон команды'), findsOneWidget);
+    },
+  );
+
+  testWidgets('просроченная сессия (401) при старте очищается ровно один раз', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'expired-tok'});
+    final gw = FakeGateway();
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+    var unauthorizedCallbacks = 0;
+    await tester.pumpWidget(SecretaryApp(api: api));
+    final originalHandler = api.onUnauthorized;
+    api.onUnauthorized = () {
+      unauthorizedCallbacks++;
+      originalHandler?.call();
+    };
+    await tester.pumpAndSettle();
+
+    expect(find.text('Войти'), findsOneWidget);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('session_token'), isNull);
+    expect(api.token, isNull);
+    expect(unauthorizedCallbacks, 0);
   });
 }

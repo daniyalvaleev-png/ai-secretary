@@ -54,7 +54,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
     if (saved != null) {
       widget.api.token = saved;
       try {
-        login = await widget.api.me();
+        login = await widget.api.me(notifyUnauthorized: false);
       } on ApiException catch (e) {
         if (e.isUnauthorized) {
           // Сервер подтвердил, что сессия недействительна или отозвана.

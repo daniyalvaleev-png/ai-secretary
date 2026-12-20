@@ -217,6 +217,13 @@ def smoke(with_browser, web_dir, port, evidence=None):
                 assert request(base,path,token)[1]["status"]=="draft_ready"
             run("stop")
             run("start")
+            for _ in range(30):
+                code, status = request(base, "/api/status")
+                if code == 200 and status.get("calendar") == "ok":
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("Calendar dependency unavailable after restart")
             assert request(base, path, token)[1]["draft"] == mail["draft"]
             assert request(base, f"/api/accounts/{created_acc['id']}", token)[1]["has_imap_password"] is True
             assert request(base, "/api/settings", token)[1]["timezone"] == "Asia/Almaty"

@@ -22,7 +22,10 @@ import (
 func startScopedTestServer(t *testing.T, cal *SQLiteCalendar, auth *ServiceAuthenticator) *httptest.Server {
 	t.Helper()
 	server := newMCPServer(cal, time.UTC)
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 	srv := httptest.NewServer(auth.Middleware(handler))
 	t.Cleanup(srv.Close)
 	return srv

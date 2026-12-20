@@ -170,7 +170,7 @@ func (h *ScopedEventHub) after(ownerID, after int64) ([]ScopedEvent, int64, bool
 	st := h.streamLocked(ownerID)
 	var out []ScopedEvent
 	resync := after > st.lastID
-	if len(st.buf) > 0 && after > 0 && after < st.buf[0].ID-1 {
+	if len(st.buf) > 0 && after < st.buf[0].ID-1 {
 		resync = true
 	}
 	for _, e := range st.buf {

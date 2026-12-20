@@ -61,6 +61,9 @@ func parseStrictTime(raw string, loc *time.Location) (time.Time, bool, error) {
 		if err != nil {
 			return time.Time{}, false, fmt.Errorf("%w: %q", ErrInvalidDateTime, s)
 		}
+		if tm.Year() < 1970 || tm.Year() > 2100 {
+			return time.Time{}, false, fmt.Errorf("%w: year out of supported range (1970-2100): %q", ErrInvalidDateTime, s)
+		}
 		return tm.In(loc), false, nil
 	}
 

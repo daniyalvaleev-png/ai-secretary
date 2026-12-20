@@ -215,10 +215,6 @@ func (c *SQLiteCalendar) SearchOwnerEvents(ctx context.Context, ownerID int64, q
 	sb := strings.Builder{}
 	sb.WriteString(`SELECT ` + scopedEventColumns + ` FROM events WHERE owner_id = ?`)
 	args = append(args, ownerID)
-	if q != "" {
-		sb.WriteString(` AND (instr(lower(title), lower(?)) > 0 OR instr(lower(description), lower(?)) > 0)`)
-		args = append(args, q, q)
-	}
 	if from != nil {
 		sb.WriteString(` AND end_unix > ?`)
 		args = append(args, from.Unix())
@@ -227,7 +223,7 @@ func (c *SQLiteCalendar) SearchOwnerEvents(ctx context.Context, ownerID int64, q
 		sb.WriteString(` AND start_unix < ?`)
 		args = append(args, to.Unix())
 	}
-	sb.WriteString(` ORDER BY start_unix ASC, id ASC LIMIT 200`)
+	sb.WriteString(` ORDER BY start_unix ASC, id ASC`)
 
 	rows, err := c.db.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
@@ -235,13 +231,23 @@ func (c *SQLiteCalendar) SearchOwnerEvents(ctx context.Context, ownerID int64, q
 	}
 	defer rows.Close()
 
+	qLower := strings.ToLower(q)
 	events := []Event{}
 	for rows.Next() {
 		ev, err := scanScopedEvent(rows, viewLoc)
 		if err != nil {
 			return nil, err
 		}
+		// SQLite's built-in lower() is ASCII-only; perform Unicode case-insensitive match in Go.
+		if qLower != "" &&
+			!strings.Contains(strings.ToLower(ev.Title), qLower) &&
+			!strings.Contains(strings.ToLower(ev.Description), qLower) {
+			continue
+		}
 		events = append(events, ev)
+		if len(events) >= 200 {
+			break
+		}
 	}
 	return events, rows.Err()
 }
@@ -338,27 +344,38 @@ func (c *SQLiteCalendar) CreateOwnerEvent(ctx context.Context, ownerID int64, e 
 
 	digest := createRequestDigest(e)
 	if idempotencyKey != "" {
-		var savedHash, savedJSON string
-		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json
+		var savedHash, savedEventID, savedJSON string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash, event_id, response_json
 			FROM calendar_idempotency WHERE owner_id = ? AND idempotency_key = ?`,
-			ownerID, idempotencyKey).Scan(&savedHash, &savedJSON)
+			ownerID, idempotencyKey).Scan(&savedHash, &savedEventID, &savedJSON)
 		if err == nil {
 			if savedHash != digest {
 				return Event{}, nil, ErrIdempotencyConflict
 			}
-			var saved storedIdempotencyPayload
-			if err := json.Unmarshal([]byte(savedJSON), &saved); err != nil {
-				return Event{}, nil, err
+			// Always return the live owner-scoped event so retries after updates never
+			// return stale metadata and deleted events never resurrect as ghosts.
+			live, liveErr := scanScopedEvent(tx.QueryRowContext(ctx, `SELECT `+scopedEventColumns+`
+				FROM events WHERE owner_id = ? AND id = ?`, ownerID, savedEventID), viewLoc)
+			if liveErr == nil {
+				var saved storedIdempotencyPayload
+				if json.Unmarshal([]byte(savedJSON), &saved) == nil {
+					for i := range saved.Conflicts {
+						saved.Conflicts[i].Start = saved.Conflicts[i].Start.In(viewLoc)
+						saved.Conflicts[i].End = saved.Conflicts[i].End.In(viewLoc)
+					}
+					return live, saved.Conflicts, nil
+				}
+				return live, []Event{}, nil
 			}
-			saved.Event.Start = saved.Event.Start.In(viewLoc)
-			saved.Event.End = saved.Event.End.In(viewLoc)
-			for i := range saved.Conflicts {
-				saved.Conflicts[i].Start = saved.Conflicts[i].Start.In(viewLoc)
-				saved.Conflicts[i].End = saved.Conflicts[i].End.In(viewLoc)
+			if !errors.Is(liveErr, sql.ErrNoRows) {
+				return Event{}, nil, liveErr
 			}
-			return saved.Event, saved.Conflicts, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			// Referenced event was deleted; purge stale idempotency record before proceeding.
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM calendar_idempotency
+				WHERE owner_id = ? AND idempotency_key = ?`, ownerID, idempotencyKey); delErr != nil {
+				return Event{}, nil, delErr
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return Event{}, nil, err
 		}
 	}
@@ -507,12 +524,20 @@ func (c *SQLiteCalendar) DeleteOwnerEvent(ctx context.Context, ownerID int64, id
 	if id == "" {
 		return ErrEventNotFound
 	}
-	res, err := c.db.ExecContext(ctx, `DELETE FROM events WHERE owner_id = ? AND id = ?`, ownerID, id)
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM events WHERE owner_id = ? AND id = ?`, ownerID, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrEventNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_idempotency WHERE owner_id = ? AND event_id = ?`, ownerID, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

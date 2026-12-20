@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -479,7 +481,11 @@ func (api *mailAPI) deleteCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	api.publishScopedEvent(r.Context(), ScopedEvent{
+	// Clean up any Core email->calendar link pointing at the deleted event so the owner
+	// does not retain an orphaned broken link and can re-add the email if desired.
+	_ = unlinkDeletedCalendarEvent(context.Background(), db, caller.OwnerID, id)
+
+	api.publishScopedEvent(context.Background(), ScopedEvent{
 		Type:          "calendar.event_deleted",
 		OwnerID:       caller.OwnerID,
 		AggregateType: "calendar_event",
@@ -538,23 +544,50 @@ func (api *mailAPI) findCalendarFreeSlots(w http.ResponseWriter, r *http.Request
 		return
 	}
 	q := r.URL.Query()
-	date := strings.TrimSpace(q.Get("date"))
-	if date == "" {
-		loc, locErr := time.LoadLocation(settings.Timezone)
-		if locErr != nil {
-			loc = time.UTC
-		}
-		date = time.Now().In(loc).Format("2006-01-02")
-	}
 	tz, err := validateOptionalTimezone(q.Get("timezone"))
 	if err != nil {
 		writeCalendarError(w, settings.Language, err)
 		return
 	}
-	dur, _ := strconv.Atoi(q.Get("duration_minutes"))
-	ws, _ := strconv.Atoi(q.Get("work_start_hour"))
-	we, _ := strconv.Atoi(q.Get("work_end_hour"))
-	res, err := svc.FindScopedFreeSlots(r.Context(), caller, date, dur, ws, we, tz)
+	effectiveTZ := settings.Timezone
+	if tz != "" {
+		effectiveTZ = tz
+	}
+	date := strings.TrimSpace(q.Get("date"))
+	if date == "" {
+		loc, locErr := time.LoadLocation(effectiveTZ)
+		if locErr != nil {
+			loc = time.UTC
+		}
+		date = time.Now().In(loc).Format("2006-01-02")
+	}
+	var dur int
+	if raw := strings.TrimSpace(q.Get("duration_minutes")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			writeCalendarError(w, settings.Language, CalendarToolError{Code: "invalid_event"})
+			return
+		}
+		dur = parsed
+	}
+	var wsPtr, wePtr *int
+	if raw := strings.TrimSpace(q.Get("work_start_hour")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeCalendarError(w, settings.Language, CalendarToolError{Code: "invalid_event"})
+			return
+		}
+		wsPtr = &parsed
+	}
+	if raw := strings.TrimSpace(q.Get("work_end_hour")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeCalendarError(w, settings.Language, CalendarToolError{Code: "invalid_event"})
+			return
+		}
+		wePtr = &parsed
+	}
+	res, err := svc.FindScopedFreeSlots(r.Context(), caller, date, dur, wsPtr, wePtr, tz)
 	if err != nil {
 		writeCalendarError(w, settings.Language, err)
 		return
@@ -585,9 +618,17 @@ func (api *mailAPI) addMessageToCalendar(w http.ResponseWriter, r *http.Request,
 		Timezone        string `json:"timezone"`
 		AllowConflicts  bool   `json:"allow_conflicts"`
 	}
-	if r.Body != nil && r.ContentLength != 0 {
-		if !decodeMailInput(w, r, &input) {
+	if r.Body != nil {
+		rawBody, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if readErr != nil {
+			writeError(w, http.StatusBadRequest, "недопустимые поля или формат JSON")
 			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			r.Body = io.NopCloser(bytes.NewReader(rawBody))
+			if !decodeMailInput(w, r, &input) {
+				return
+			}
 		}
 	}
 
@@ -691,7 +732,7 @@ func (api *mailAPI) addMessageToCalendar(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	api.publishScopedEvent(r.Context(), ScopedEvent{
+	api.publishScopedEvent(context.Background(), ScopedEvent{
 		Type:          "calendar.event_created",
 		OwnerID:       store.ownerID,
 		AccountID:     updatedMsg.AccountID,
@@ -834,4 +875,25 @@ func finalizeMessageCalendarSuccess(ctx context.Context, store mailStore, messag
 		return scopedMessage{}, err
 	}
 	return store.get(ctx, messageID)
+}
+
+func unlinkDeletedCalendarEvent(ctx context.Context, database *sql.DB, ownerID int64, calendarEventID string) error {
+	if database == nil || ownerID <= 0 || strings.TrimSpace(calendarEventID) == "" {
+		return nil
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE messages
+		SET calendar_event_id='', calendar_status='', revision=revision+1
+		WHERE owner_id=? AND calendar_event_id=? AND deleted_at IS NULL`, ownerID, calendarEventID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM message_calendar_links
+		WHERE owner_id=? AND calendar_event_id=?`, ownerID, calendarEventID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

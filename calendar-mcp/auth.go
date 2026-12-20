@@ -188,9 +188,14 @@ func (a *ServiceAuthenticator) keyForIssuer(issuer string) (string, bool) {
 
 func (a *ServiceAuthenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Reject arbitrary client owner_id injection via query or header.
+		// Reject arbitrary client owner_id injection via query or header, and disallow
+		// unsigned query parameters on the Streamable HTTP MCP endpoint.
 		if r.URL.Query().Has("owner_id") || strings.TrimSpace(r.Header.Get("X-Owner-ID")) != "" {
 			http.Error(w, "client-supplied owner_id is forbidden", http.StatusBadRequest)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			http.Error(w, "unexpected query parameters on signed service endpoint", http.StatusBadRequest)
 			return
 		}
 
@@ -216,6 +221,11 @@ func (a *ServiceAuthenticator) Middleware(next http.Handler) http.Handler {
 		dec := json.NewDecoder(bytes.NewReader(rawClaims))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&claims); err != nil {
+			http.Error(w, "invalid service claims", http.StatusUnauthorized)
+			return
+		}
+		var trailing json.RawMessage
+		if err := dec.Decode(&trailing); err != io.EOF {
 			http.Error(w, "invalid service claims", http.StatusUnauthorized)
 			return
 		}
@@ -252,7 +262,7 @@ func (a *ServiceAuthenticator) Middleware(next http.Handler) http.Handler {
 			http.Error(w, "invalid request nonce", http.StatusUnauthorized)
 			return
 		}
-		if claims.ExpiresAt <= now || claims.IssuedAt > now+maxServiceClockSkew || claims.ExpiresAt-claims.IssuedAt > maxServiceTokenTTL {
+		if claims.IssuedAt <= 0 || claims.ExpiresAt <= claims.IssuedAt || claims.ExpiresAt <= now || claims.IssuedAt > now+maxServiceClockSkew || claims.ExpiresAt-claims.IssuedAt > maxServiceTokenTTL {
 			http.Error(w, "service authorization expired or invalid window", http.StatusUnauthorized)
 			return
 		}
@@ -330,22 +340,30 @@ func (a *ServiceAuthenticator) Middleware(next http.Handler) http.Handler {
 }
 
 func containsInjectedOwnerID(body []byte) bool {
-	if len(body) == 0 || !bytes.Contains(body, []byte("owner_id")) {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return false
 	}
-	var payload map[string]any
+	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return false
 	}
-	if _, has := payload["owner_id"]; has {
-		return true
-	}
-	if params, ok := payload["params"].(map[string]any); ok {
-		if _, has := params["owner_id"]; has {
-			return true
+	return hasOwnerIDKey(payload)
+}
+
+func hasOwnerIDKey(v any) bool {
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			if strings.EqualFold(strings.TrimSpace(k), "owner_id") {
+				return true
+			}
+			if hasOwnerIDKey(val) {
+				return true
+			}
 		}
-		if args, ok := params["arguments"].(map[string]any); ok {
-			if _, has := args["owner_id"]; has {
+	case []any:
+		for _, item := range node {
+			if hasOwnerIDKey(item) {
 				return true
 			}
 		}
