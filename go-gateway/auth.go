@@ -285,6 +285,10 @@ func hashToken(token string) string {
 }
 
 func newSession(userID int64) (token string, expires time.Time, err error) {
+	return newSessionWithDevice(userID, "")
+}
+
+func newSessionWithDevice(userID int64, deviceLabel string) (token string, expires time.Time, err error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, err
@@ -292,9 +296,9 @@ func newSession(userID int64) (token string, expires time.Time, err error) {
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	expires = time.Now().Add(sessionTTL)
 
-	res, err := db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, created_at, expires_at)
-		SELECT ?, id, auth_version, ?, ? FROM users WHERE id = ?`,
-		hashToken(token), time.Now().Unix(), expires.Unix(), userID)
+	res, err := db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, device_label, created_at, expires_at)
+		SELECT ?, id, auth_version, ?, ?, ? FROM users WHERE id = ?`,
+		hashToken(token), deviceLabel, time.Now().Unix(), expires.Unix(), userID)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -476,8 +480,9 @@ func newAuthHandlers() *authHandlers {
 // POST /api/login {"login":"...","password":"..."} → {"token":"...","expires_at":"...","login":"..."}
 func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Login    string `json:"login"`
-		Password string `json:"password"`
+		Login       string `json:"login"`
+		Password    string `json:"password"`
+		DeviceLabel string `json:"device_label"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "тело должно быть JSON: {\"login\":\"...\",\"password\":\"...\"}")
@@ -502,7 +507,8 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.perLogin.reset(loginKey)
-	token, expires, err := newSession(u.ID)
+	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
+	token, expires, err := newSessionWithDevice(u.ID, device)
 	if err != nil {
 		log.Printf("⚠️ Создание сессии: %v", err)
 		writeError(w, http.StatusInternalServerError, "ошибка базы")

@@ -72,7 +72,7 @@ def verify_migrations_and_backup_restore() -> None:
             run(["go", "run", ".", "migrate-db", str(cal_db)], ROOT / "calendar-mcp")
 
         c = sqlite3.connect(core_db)
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 9
         assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
         assert c.execute("SELECT count(*) FROM emails").fetchone()[0] == 1
@@ -112,7 +112,7 @@ def verify_migrations_and_backup_restore() -> None:
         transfer("backup", core_db, cal_db, snap_dir)
         transfer("restore", snap_dir / "core/secretary.db", snap_dir / "calendar/calendar.db", restore_dir)
         rc = sqlite3.connect(restore_dir / "core/secretary.db")
-        assert rc.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert rc.execute("PRAGMA user_version").fetchone()[0] == 9
         assert rc.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         rc.close()
         rcal = sqlite3.connect(restore_dir / "calendar/calendar.db")
@@ -122,7 +122,7 @@ def verify_migrations_and_backup_restore() -> None:
 
         # 2. If local restored historical copies exist under .local/, verify them strictly read-only.
         for label, src, module, expected_ver in [
-            ("core", ROOT / ".local/v035-backups/core-v6-copy.db", "go-gateway", 8),
+            ("core", ROOT / ".local/v035-backups/core-v6-copy.db", "go-gateway", 9),
             ("calendar", ROOT / ".local/v035-backups/calendar-v1-copy.db", "calendar-mcp", 2),
         ]:
             if not src.is_file():
@@ -133,10 +133,12 @@ def verify_migrations_and_backup_restore() -> None:
             for _ in range(2):
                 run(["go", "run", ".", "migrate-db", str(copy_dst)], ROOT / module)
             conn = sqlite3.connect(copy_dst)
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == expected_ver
-            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-            conn.close()
+            try:
+                assert conn.execute("PRAGMA user_version").fetchone()[0] == expected_ver
+                assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            finally:
+                conn.close()
             assert _sha256(src) == before, f"read-only source {src} changed!"
     print("[v0.3.5] Migrations, legacy preservation, and snapshot restore: PASS")
 

@@ -577,7 +577,7 @@ func TestDurableMigrationV7RollbackPreservation(t *testing.T) {
 	migrationScalar(t, raw, 0, "SELECT count(*) FROM sqlite_schema WHERE name='durable_jobs'")
 	migrationExec(t, raw, "DROP TABLE outbox_state")
 	for i := 0; i < 2; i++ {
-		if err = migrateGateway(ctx, raw, dir, gatewayMigrations); err != nil {
+		if err = migrateGateway(ctx, raw, dir, gatewayMigrations[:8]); err != nil {
 			t.Fatal(err)
 		}
 	}

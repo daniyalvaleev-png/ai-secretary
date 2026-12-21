@@ -2,8 +2,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
-import 'screens/emails_screen.dart';
+import 'draft_store.dart';
+import 'models.dart';
 import 'screens/login_screen.dart';
+import 'screens/workspace_shell.dart';
 import 'ui.dart';
 
 void main() => runApp(SecretaryApp(api: ApiClient()));
@@ -11,8 +13,8 @@ void main() => runApp(SecretaryApp(api: ApiClient()));
 const _tokenKey = 'session_token';
 const _serverKey = 'server_url';
 
-/// Корень приложения: помнит, вошёл ли пользователь, сохраняет локальную сессию
-/// при временной недоступности Core и различает ошибку авторизации (401) от сетевого отказа.
+/// Корень приложения: управляет сессией, живой темой/локалью из серверных настроек,
+/// сохраняет локальную сессию при временной недоступности Core и различает 401 от сети.
 class SecretaryApp extends StatefulWidget {
   const SecretaryApp({super.key, required this.api});
 
@@ -25,6 +27,7 @@ class SecretaryApp extends StatefulWidget {
 class _SecretaryAppState extends State<SecretaryApp> {
   final _navigator = GlobalKey<NavigatorState>();
   String? _login;
+  UserSettings _settings = UserSettings();
   bool _restoring = true;
   String? _connectionError;
 
@@ -35,8 +38,15 @@ class _SecretaryAppState extends State<SecretaryApp> {
     _restoreSession();
   }
 
-  /// Токен и адрес сервера хранятся между запусками (в вебе — в localStorage браузера).
-  /// Локальная сессия удаляется ТОЛЬКО при подтверждённом 401, но не при временном сетевом сбое.
+  Future<UserSettings> _fetchSettingsOrDefault() async {
+    try {
+      return await widget.api.settings();
+    } catch (_) {
+      // Minimal test gateways may not serve /api/settings; keep safe defaults.
+      return UserSettings();
+    }
+  }
+
   Future<void> _restoreSession() async {
     if (mounted) {
       setState(() {
@@ -51,17 +61,17 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final saved = prefs.getString(_tokenKey);
     String? login;
     String? connectionError;
+    var loadedSettings = UserSettings();
     if (saved != null) {
       widget.api.token = saved;
       try {
         login = await widget.api.me(notifyUnauthorized: false);
+        loadedSettings = await _fetchSettingsOrDefault();
       } on ApiException catch (e) {
         if (e.isUnauthorized) {
-          // Сервер подтвердил, что сессия недействительна или отозвана.
           await prefs.remove(_tokenKey);
           widget.api.token = null;
         } else {
-          // Временная недоступность Core, таймаут или 5xx: локальную сессию сохраняем.
           connectionError = e.message;
         }
       } catch (_) {
@@ -72,6 +82,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
     if (!mounted) return;
     setState(() {
       _login = login;
+      _settings = loadedSettings;
       _connectionError = connectionError;
       _restoring = false;
     });
@@ -81,14 +92,20 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_tokenKey, widget.api.token!);
     await prefs.setString(_serverKey, widget.api.baseUrl);
+    final loadedSettings = await _fetchSettingsOrDefault();
+    if (!mounted) return;
     setState(() {
       _login = login;
+      _settings = loadedSettings;
       _connectionError = null;
     });
   }
 
-  /// Пытается подтвердить отзыв сессии на сервере.
-  /// Возвращает null при подтверждённом выходе или текст ошибки, если сервер не подтвердил logout.
+  Future<void> _onTokenUpdated(String newToken) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_tokenKey, newToken);
+  }
+
   Future<String?> _logout() async {
     try {
       await widget.api.logout();
@@ -101,24 +118,27 @@ class _SecretaryAppState extends State<SecretaryApp> {
     return null;
   }
 
-  /// Принудительная очистка только на текущем устройстве по явному выбору пользователя.
   Future<void> _forceLocalSignOut() async {
     widget.api.token = null;
     await _forgetSession();
   }
 
-  /// Сервер ответил 401 посреди работы — закрываем все экраны и показываем вход
   void _onSessionLost() {
     _navigator.currentState?.popUntil((route) => route.isFirst);
     _forgetSession();
   }
 
   Future<void> _forgetSession() async {
+    final prevLogin = _login;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_tokenKey);
+    if (prevLogin != null) {
+      await DraftStore.clearForUser(widget.api.baseUrl, prevLogin);
+    }
     if (mounted) {
       setState(() {
         _login = null;
+        _settings = UserSettings();
         _connectionError = null;
       });
     }
@@ -138,32 +158,37 @@ class _SecretaryAppState extends State<SecretaryApp> {
     } else if (_login == null) {
       home = LoginScreen(api: widget.api, onLoggedIn: _onLoggedIn);
     } else {
-      home = EmailsScreen(
+      home = WorkspaceShell(
+        key: ValueKey('workspace|${widget.api.baseUrl}|$_login'),
         api: widget.api,
         login: _login!,
+        settings: _settings,
+        onSettingsChanged: (updated) {
+          if (mounted) setState(() => _settings = updated);
+        },
         onLogout: _logout,
         onForceLocalLogout: _forceLocalSignOut,
+        onTokenUpdated: _onTokenUpdated,
       );
     }
 
+    final isEn = _settings.language.toLowerCase().startsWith('en');
+
     return MaterialApp(
-      title: 'ИИ-секретарь',
+      title: isEn ? 'AI Secretary' : 'ИИ-секретарь',
       navigatorKey: _navigator,
       debugShowCheckedModeBanner: false,
       theme: buildTheme(Brightness.light),
       darkTheme: buildTheme(Brightness.dark),
-      themeMode:
-          ThemeMode.system, // тёмная тема — если она включена на телефоне/компе
-      // Системные надписи (Копировать, Вставить, Назад…) — по-русски
-      locale: const Locale('ru'),
-      supportedLocales: const [Locale('ru')],
+      themeMode: parseThemeMode(_settings.themeMode),
+      locale: Locale(isEn ? 'en' : 'ru'),
+      supportedLocales: const [Locale('ru'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      // На широком экране (браузер на компе) не растягиваем всё на всю ширину
       builder: (context, child) => ColoredBox(
         color: Theme.of(context).scaffoldBackgroundColor,
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
+            constraints: const BoxConstraints(maxWidth: 1280),
             child: child,
           ),
         ),
@@ -192,30 +217,25 @@ class _OfflineSessionScreen extends StatelessWidget {
           padding: const EdgeInsets.all(24),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                EmptyState(
-                  icon: Icons.cloud_off,
-                  title: 'Сервер временно недоступен',
-                  subtitle:
-                      '$message\n\nЛокальная сессия сохранена. Повторите подключение, когда Core снова станет доступен.',
-                  action: Column(
-                    children: [
-                      FilledButton.icon(
-                        onPressed: onRetry,
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Повторить подключение'),
-                      ),
-                      const SizedBox(height: 8),
-                      TextButton(
-                        onPressed: onSignOutLocally,
-                        child: const Text('Сменить сервер / Войти заново'),
-                      ),
-                    ],
+            child: EmptyState(
+              icon: Icons.cloud_off,
+              title: 'Сервер временно недоступен',
+              subtitle:
+                  '$message\n\nЛокальная сессия сохранена. Повторите подключение, когда Core снова станет доступен.',
+              action: Column(
+                children: [
+                  FilledButton.icon(
+                    onPressed: onRetry,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Повторить подключение'),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: onSignOutLocally,
+                    child: const Text('Сменить сервер / Войти заново'),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

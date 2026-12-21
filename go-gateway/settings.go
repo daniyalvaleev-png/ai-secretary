@@ -60,24 +60,53 @@ type accountsSummary struct {
 	Enabled int `json:"enabled"`
 }
 
+type profileSettings struct {
+	DisplayName string `json:"display_name"`
+}
+
+type appearanceSettings struct {
+	ThemeMode string `json:"theme_mode"`
+}
+
+type automationSettings struct {
+	AutoSyncEnabled         bool `json:"auto_sync_enabled"`
+	ExtractMeetings         bool `json:"extract_meetings"`
+	RequireSendConfirmation bool `json:"require_send_confirmation"`
+}
+
 type userSettings struct {
-	Version          int64                `json:"version"`
-	Language         string               `json:"language"`
-	Timezone         string               `json:"timezone"`
-	Sync             syncSettings         `json:"sync"`
-	Notifications    notificationSettings `json:"notifications"`
-	AI               aiSettings           `json:"ai"`
-	Channels         channelSettings      `json:"channels"`
-	DefaultAccountID *int64               `json:"default_account_id"`
-	AccountsSummary  accountsSummary      `json:"accounts_summary"`
-	UpdatedAt        string               `json:"updated_at,omitempty"`
+	Version             int64                `json:"version"`
+	Profile             profileSettings      `json:"profile"`
+	Appearance          appearanceSettings   `json:"appearance"`
+	OnboardingCompleted bool                 `json:"onboarding_completed"`
+	Language            string               `json:"language"`
+	Timezone            string               `json:"timezone"`
+	Sync                syncSettings         `json:"sync"`
+	Notifications       notificationSettings `json:"notifications"`
+	AI                  aiSettings           `json:"ai"`
+	Automation          automationSettings   `json:"automation"`
+	Channels            channelSettings      `json:"channels"`
+	DefaultAccountID    *int64               `json:"default_account_id"`
+	AccountsSummary     accountsSummary      `json:"accounts_summary"`
+	UpdatedAt           string               `json:"updated_at,omitempty"`
+}
+
+func decodeJSONString(raw string, dst any) error {
+	return json.Unmarshal([]byte(raw), dst)
 }
 
 func defaultUserSettings() userSettings {
 	return userSettings{
-		Version:  1,
-		Language: "ru",
-		Timezone: "Europe/Moscow",
+		Version: 1,
+		Profile: profileSettings{
+			DisplayName: "",
+		},
+		Appearance: appearanceSettings{
+			ThemeMode: "system",
+		},
+		OnboardingCompleted: false,
+		Language:            "ru",
+		Timezone:            "Europe/Moscow",
 		Sync: syncSettings{
 			DefaultIntervalSeconds: 120,
 		},
@@ -93,6 +122,11 @@ func defaultUserSettings() userSettings {
 			ReplyTone:   "neutral",
 			Signature:   "",
 		},
+		Automation: automationSettings{
+			AutoSyncEnabled:         true,
+			ExtractMeetings:         true,
+			RequireSendConfirmation: true,
+		},
 		Channels: channelSettings{
 			Web:      channelToggle{Enabled: true},
 			Android:  channelToggle{Enabled: true},
@@ -100,6 +134,12 @@ func defaultUserSettings() userSettings {
 			Telegram: channelToggle{Enabled: false},
 		},
 	}
+}
+
+var allowedThemeModes = map[string]bool{
+	"system": true,
+	"light":  true,
+	"dark":   true,
 }
 
 var allowedReplyTones = map[string]bool{
@@ -110,6 +150,20 @@ var allowedReplyTones = map[string]bool{
 }
 
 func validateUserSettings(s *userSettings) error {
+	s.Profile.DisplayName = strings.TrimSpace(cleanText(s.Profile.DisplayName))
+	if utf8.RuneCountInString(s.Profile.DisplayName) > 120 {
+		return fmt.Errorf("%w: имя профиля длиннее 120 символов", errInvalidSettings)
+	}
+	s.Appearance.ThemeMode = strings.ToLower(strings.TrimSpace(s.Appearance.ThemeMode))
+	if s.Appearance.ThemeMode == "" {
+		s.Appearance.ThemeMode = "system"
+	}
+	if !allowedThemeModes[s.Appearance.ThemeMode] {
+		return fmt.Errorf("%w: тема должна быть system, light или dark", errInvalidSettings)
+	}
+	if !s.Automation.RequireSendConfirmation {
+		return fmt.Errorf("%w: отправка писем всегда требует подтверждения пользователя", errInvalidSettings)
+	}
 	s.Language = strings.TrimSpace(s.Language)
 	if !langCodeRe.MatchString(s.Language) {
 		return fmt.Errorf("%w: некорректный код языка", errInvalidSettings)
@@ -139,10 +193,17 @@ func validateUserSettings(s *userSettings) error {
 }
 
 type settingsPatch struct {
-	ExpectedVersion *int64  `json:"expected_version"`
-	Language        *string `json:"language"`
-	Timezone        *string `json:"timezone"`
-	Sync            *struct {
+	ExpectedVersion     *int64  `json:"expected_version"`
+	OnboardingCompleted *bool   `json:"onboarding_completed"`
+	Profile             *struct {
+		DisplayName *string `json:"display_name"`
+	} `json:"profile"`
+	Appearance *struct {
+		ThemeMode *string `json:"theme_mode"`
+	} `json:"appearance"`
+	Language *string `json:"language"`
+	Timezone *string `json:"timezone"`
+	Sync     *struct {
 		DefaultIntervalSeconds *int `json:"default_interval_seconds"`
 	} `json:"sync"`
 	Notifications *struct {
@@ -157,6 +218,11 @@ type settingsPatch struct {
 		ReplyTone   *string `json:"reply_tone"`
 		Signature   *string `json:"signature"`
 	} `json:"ai"`
+	Automation *struct {
+		AutoSyncEnabled         *bool `json:"auto_sync_enabled"`
+		ExtractMeetings         *bool `json:"extract_meetings"`
+		RequireSendConfirmation *bool `json:"require_send_confirmation"`
+	} `json:"automation"`
 	Channels *struct {
 		Web      *channelToggle `json:"web"`
 		Android  *channelToggle `json:"android"`
@@ -167,23 +233,30 @@ type settingsPatch struct {
 
 func (s mailStore) getSettings(ctx context.Context) (userSettings, error) {
 	result := defaultUserSettings()
-	var notifRaw, aiRaw, chanRaw string
+	var notifRaw, aiRaw, chanRaw, autoRaw string
+	var onboarding int
 	var updatedAt int64
-	err := s.db.QueryRowContext(ctx, `SELECT version, language, timezone, default_sync_interval_seconds,
-		notifications_json, ai_json, channels_json, updated_at
+	err := s.db.QueryRowContext(ctx, `SELECT version, display_name, theme_mode, onboarding_completed, language, timezone, default_sync_interval_seconds,
+		notifications_json, ai_json, automation_json, channels_json, updated_at
 		FROM user_settings WHERE owner_id=?`, s.ownerID).Scan(
-		&result.Version, &result.Language, &result.Timezone, &result.Sync.DefaultIntervalSeconds,
-		&notifRaw, &aiRaw, &chanRaw, &updatedAt,
+		&result.Version, &result.Profile.DisplayName, &result.Appearance.ThemeMode, &onboarding,
+		&result.Language, &result.Timezone, &result.Sync.DefaultIntervalSeconds,
+		&notifRaw, &aiRaw, &autoRaw, &chanRaw, &updatedAt,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return result, err
 	}
 	if err == nil {
+		result.OnboardingCompleted = onboarding != 0
 		if notifRaw != "" && notifRaw != "{}" {
 			_ = json.Unmarshal([]byte(notifRaw), &result.Notifications)
 		}
 		if aiRaw != "" && aiRaw != "{}" {
 			_ = json.Unmarshal([]byte(aiRaw), &result.AI)
+		}
+		if autoRaw != "" && autoRaw != "{}" {
+			_ = json.Unmarshal([]byte(autoRaw), &result.Automation)
+			result.Automation.RequireSendConfirmation = true
 		}
 		if chanRaw != "" && chanRaw != "{}" {
 			_ = json.Unmarshal([]byte(chanRaw), &result.Channels)
@@ -215,21 +288,28 @@ func (s mailStore) updateSettings(ctx context.Context, patch settingsPatch) (use
 
 	current := defaultUserSettings()
 	var exists bool
-	var notifRaw, aiRaw, chanRaw string
-	err = tx.QueryRowContext(ctx, `SELECT version, language, timezone, default_sync_interval_seconds,
-		notifications_json, ai_json, channels_json
+	var notifRaw, aiRaw, autoRaw, chanRaw string
+	var onboarding int
+	err = tx.QueryRowContext(ctx, `SELECT version, display_name, theme_mode, onboarding_completed, language, timezone, default_sync_interval_seconds,
+		notifications_json, ai_json, automation_json, channels_json
 		FROM user_settings WHERE owner_id=?`, s.ownerID).Scan(
-		&current.Version, &current.Language, &current.Timezone, &current.Sync.DefaultIntervalSeconds,
-		&notifRaw, &aiRaw, &chanRaw,
+		&current.Version, &current.Profile.DisplayName, &current.Appearance.ThemeMode, &onboarding,
+		&current.Language, &current.Timezone, &current.Sync.DefaultIntervalSeconds,
+		&notifRaw, &aiRaw, &autoRaw, &chanRaw,
 	)
 	switch {
 	case err == nil:
 		exists = true
+		current.OnboardingCompleted = onboarding != 0
 		if notifRaw != "" && notifRaw != "{}" {
 			_ = json.Unmarshal([]byte(notifRaw), &current.Notifications)
 		}
 		if aiRaw != "" && aiRaw != "{}" {
 			_ = json.Unmarshal([]byte(aiRaw), &current.AI)
+		}
+		if autoRaw != "" && autoRaw != "{}" {
+			_ = json.Unmarshal([]byte(autoRaw), &current.Automation)
+			current.Automation.RequireSendConfirmation = true
 		}
 		if chanRaw != "" && chanRaw != "{}" {
 			_ = json.Unmarshal([]byte(chanRaw), &current.Channels)
@@ -244,6 +324,15 @@ func (s mailStore) updateSettings(ctx context.Context, patch settingsPatch) (use
 		return userSettings{}, errSettingsConflict
 	}
 
+	if patch.OnboardingCompleted != nil {
+		current.OnboardingCompleted = *patch.OnboardingCompleted
+	}
+	if patch.Profile != nil && patch.Profile.DisplayName != nil {
+		current.Profile.DisplayName = *patch.Profile.DisplayName
+	}
+	if patch.Appearance != nil && patch.Appearance.ThemeMode != nil {
+		current.Appearance.ThemeMode = *patch.Appearance.ThemeMode
+	}
 	if patch.Language != nil {
 		current.Language = *patch.Language
 	}
@@ -281,6 +370,17 @@ func (s mailStore) updateSettings(ctx context.Context, patch settingsPatch) (use
 			current.AI.Signature = *patch.AI.Signature
 		}
 	}
+	if patch.Automation != nil {
+		if patch.Automation.AutoSyncEnabled != nil {
+			current.Automation.AutoSyncEnabled = *patch.Automation.AutoSyncEnabled
+		}
+		if patch.Automation.ExtractMeetings != nil {
+			current.Automation.ExtractMeetings = *patch.Automation.ExtractMeetings
+		}
+		if patch.Automation.RequireSendConfirmation != nil {
+			current.Automation.RequireSendConfirmation = *patch.Automation.RequireSendConfirmation
+		}
+	}
 	if patch.Channels != nil {
 		if patch.Channels.Web != nil {
 			current.Channels.Web = *patch.Channels.Web
@@ -307,6 +407,10 @@ func (s mailStore) updateSettings(ctx context.Context, patch settingsPatch) (use
 	if err != nil {
 		return userSettings{}, err
 	}
+	autoBytes, err := json.Marshal(current.Automation)
+	if err != nil {
+		return userSettings{}, err
+	}
 	chanBytes, err := json.Marshal(current.Channels)
 	if err != nil {
 		return userSettings{}, err
@@ -314,18 +418,20 @@ func (s mailStore) updateSettings(ctx context.Context, patch settingsPatch) (use
 
 	if !exists {
 		_, err = tx.ExecContext(ctx, `INSERT INTO user_settings(
-			owner_id, version, language, timezone, default_sync_interval_seconds,
-			notifications_json, ai_json, channels_json, updated_at)
-			VALUES(?, 2, ?, ?, ?, ?, ?, ?, unixepoch())`,
-			s.ownerID, current.Language, current.Timezone, current.Sync.DefaultIntervalSeconds,
-			string(notifBytes), string(aiBytes), string(chanBytes))
+			owner_id, version, display_name, theme_mode, onboarding_completed, language, timezone, default_sync_interval_seconds,
+			notifications_json, ai_json, automation_json, channels_json, updated_at)
+			VALUES(?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())`,
+			s.ownerID, current.Profile.DisplayName, current.Appearance.ThemeMode, boolToInt(current.OnboardingCompleted),
+			current.Language, current.Timezone, current.Sync.DefaultIntervalSeconds,
+			string(notifBytes), string(aiBytes), string(autoBytes), string(chanBytes))
 	} else {
 		_, err = tx.ExecContext(ctx, `UPDATE user_settings SET
-			version=version+1, language=?, timezone=?, default_sync_interval_seconds=?,
-			notifications_json=?, ai_json=?, channels_json=?, updated_at=unixepoch()
+			version=version+1, display_name=?, theme_mode=?, onboarding_completed=?, language=?, timezone=?, default_sync_interval_seconds=?,
+			notifications_json=?, ai_json=?, automation_json=?, channels_json=?, updated_at=unixepoch()
 			WHERE owner_id=? AND version=?`,
+			current.Profile.DisplayName, current.Appearance.ThemeMode, boolToInt(current.OnboardingCompleted),
 			current.Language, current.Timezone, current.Sync.DefaultIntervalSeconds,
-			string(notifBytes), string(aiBytes), string(chanBytes), s.ownerID, current.Version)
+			string(notifBytes), string(aiBytes), string(autoBytes), string(chanBytes), s.ownerID, current.Version)
 	}
 	if err != nil {
 		return userSettings{}, err

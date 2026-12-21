@@ -263,8 +263,8 @@ func (api *mailAPI) draft(from ...string) messageAction {
 			status, draft := "draft_failed", claimed.Draft
 			meetingTitle, meetingStart, meetingEnd, calendarNote := claimed.MeetingTitle, claimed.MeetingStart, claimed.MeetingEnd, claimed.CalendarNote
 			if err == nil && opCtx.Err() == nil && result.UID == claimed.ID && result.Problems == "" && strings.TrimSpace(result.Draft) != "" && utf8.RuneCountInString(result.Draft) <= 5000 {
-				status, draft = "draft_ready", result.Draft
-				if result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
+				status, draft = "draft_ready", applyOwnerSignature(result.Draft, settings.AI.Signature)
+				if settings.Automation.ExtractMeetings && result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
 					meetingTitle = strings.TrimSpace(result.Meeting.Title)
 					meetingStart = strings.TrimSpace(result.Meeting.Start)
 					meetingEnd = strings.TrimSpace(result.Meeting.End)

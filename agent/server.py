@@ -48,6 +48,8 @@ class DraftRequest(BaseModel):
     timezone: str = Field(default="Europe/Moscow", max_length=64)
     language: str = Field(default="ru", max_length=16)
     reference_time: str = Field(default="", max_length=64)
+    reply_tone: str = Field(default="neutral", max_length=16)
+    extract_meetings: bool = True
 
 
 class MeetingOut(BaseModel):
@@ -93,7 +95,9 @@ def draft(req: DraftRequest):
     if "language" in params:
         kwargs["language"] = lang
     if "extract_meetings" in params:
-        kwargs["extract_meetings"] = True
+        kwargs["extract_meetings"] = bool(req.extract_meetings)
+    if "reply_tone" in params:
+        kwargs["reply_tone"] = req.reply_tone
 
     result = make_draft(req.sender, req.subject, req.body, **kwargs)
 

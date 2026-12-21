@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Модель на CPU думает до минуты, а граф может сделать до 3 попыток — даём с запасом
@@ -18,13 +20,28 @@ var agentHTTP = &http.Client{
 }
 
 type draftRequest struct {
-	UID           int64  `json:"uid"`
-	Sender        string `json:"sender"`
-	Subject       string `json:"subject"`
-	Body          string `json:"body"`
-	Timezone      string `json:"timezone,omitempty"`
-	Language      string `json:"language,omitempty"`
-	ReferenceTime string `json:"reference_time,omitempty"`
+	UID             int64  `json:"uid"`
+	Sender          string `json:"sender"`
+	Subject         string `json:"subject"`
+	Body            string `json:"body"`
+	Timezone        string `json:"timezone,omitempty"`
+	Language        string `json:"language,omitempty"`
+	ReferenceTime   string `json:"reference_time,omitempty"`
+	ReplyTone       string `json:"reply_tone,omitempty"`
+	ExtractMeetings *bool  `json:"extract_meetings,omitempty"`
+}
+
+func applyOwnerSignature(draft, signature string) string {
+	draft = strings.TrimSpace(draft)
+	sig := strings.TrimSpace(signature)
+	if sig == "" || draft == "" || strings.HasSuffix(draft, sig) {
+		return draft
+	}
+	combined := draft + "\n\n" + sig
+	if utf8.RuneCountInString(combined) > 5000 {
+		return draft
+	}
+	return combined
 }
 
 type draftResponse struct {
@@ -67,14 +84,17 @@ func requestScopedDraftCtx(ctx context.Context, agentURL, apiKey string, message
 	if lang == "" {
 		lang = "ru"
 	}
+	extractMeetings := settings.Automation.ExtractMeetings
 	return requestAgentDraft(ctx, agentURL, apiKey, "/draft/scoped", draftRequest{
-		UID:           message.ID,
-		Sender:        message.From,
-		Subject:       message.Subject,
-		Body:          message.Body,
-		Timezone:      tz,
-		Language:      lang,
-		ReferenceTime: time.Now().In(loc).Format(time.RFC3339),
+		UID:             message.ID,
+		Sender:          message.From,
+		Subject:         message.Subject,
+		Body:            message.Body,
+		Timezone:        tz,
+		Language:        lang,
+		ReferenceTime:   time.Now().In(loc).Format(time.RFC3339),
+		ReplyTone:       settings.AI.ReplyTone,
+		ExtractMeetings: &extractMeetings,
 	})
 }
 

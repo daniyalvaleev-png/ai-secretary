@@ -121,6 +121,7 @@ func (o *durableOutbox) read(ctx context.Context, owner, after int64, limit int)
 		if e.AggregateType == "message" {
 			e.UID, _ = strconv.ParseInt(e.AggregateID, 10, 64)
 		}
+		e.Important = shouldNotifyImportant(ctx, tx, owner, e.Type, e.AggregateID, e.Important, time.Now())
 		events = append(events, e)
 		last = e.ID
 	}

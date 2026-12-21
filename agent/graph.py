@@ -123,6 +123,7 @@ class DraftState(TypedDict):
     today: str  # 2026-10-26 — «сегодня» для таблицы дат; в eval фиксируется
     timezone: str
     language: str
+    reply_tone: str
     extracted: Extracted | None  # встреча из письма, как её поняла модель
     meeting: Meeting | None  # что положить в календарь по кнопке
     calendar_note: str  # факты из календаря для черновика
@@ -163,6 +164,19 @@ def write_draft(state: DraftState) -> dict:
         text += "\n\n" + state["calendar_note"]  # «Календарь: …» — формат как в примерах
 
     lang = normalize_language(state.get("language", "ru"))
+    tone = (state.get("reply_tone") or "neutral").strip().lower()
+    tone_hints_ru = {
+        "formal": "Предпочтительный тон владельца: официальный, на «вы».",
+        "friendly": "Предпочтительный тон владельца: тёплый и дружелюбный (но без фамильярности, если отправитель пишет официально).",
+        "concise": "Предпочтительный тон владельца: максимально коротко, 1–2 предложения по сути.",
+    }
+    tone_hints_en = {
+        "formal": "Owner preferred tone: formal and polite.",
+        "friendly": "Owner preferred tone: warm and friendly while respecting formal senders.",
+        "concise": "Owner preferred tone: extra concise, 1-2 crisp sentences.",
+    }
+    if tone_hint := (tone_hints_en if lang == "en" else tone_hints_ru).get(tone):
+        text += f"\n\n{tone_hint}"
     if state["problems"]:
         if lang == "en":
             text += f"\n\nPrevious draft had issues: {state['problems']}. Write a new reply."
@@ -252,6 +266,7 @@ def make_draft(
     extract_meetings: bool = True,
     timezone_name: str = "Europe/Moscow",
     language: str = "ru",
+    reply_tone: str = "neutral",
 ) -> DraftState:
     state: DraftState = {
         "sender": sender,
@@ -263,6 +278,7 @@ def make_draft(
         "today": (today or date.today()).isoformat(),
         "timezone": timezone_name,
         "language": normalize_language(language),
+        "reply_tone": reply_tone,
         "extracted": None,
         "meeting": None,
         "calendar_note": "",

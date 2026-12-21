@@ -312,8 +312,9 @@ func (a *App) runDraft(ctx context.Context, j durableJob, store mailStore) jobOu
 	if result.UID != m.ID || result.Problems != "" || strings.TrimSpace(result.Draft) == "" || utf8.RuneCountInString(result.Draft) > 5000 {
 		return jobOutcome{code: "draft_invalid"}
 	}
+	draftText := applyOwnerSignature(result.Draft, settings.AI.Signature)
 	meetingTitle, meetingStart, meetingEnd, calendarNote := m.MeetingTitle, m.MeetingStart, m.MeetingEnd, m.CalendarNote
-	if result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
+	if settings.Automation.ExtractMeetings && result.Meeting != nil && strings.TrimSpace(result.Meeting.Start) != "" {
 		meetingTitle = strings.TrimSpace(result.Meeting.Title)
 		meetingStart = strings.TrimSpace(result.Meeting.Start)
 		meetingEnd = strings.TrimSpace(result.Meeting.End)
@@ -324,7 +325,7 @@ func (a *App) runDraft(ctx context.Context, j durableJob, store mailStore) jobOu
 		calendarNote = (&mailAPI{app: a}).checkMeetingAvailabilityNote(ctx, j.OwnerID, ref, settings, meetingStart, meetingEnd)
 	}
 	return jobOutcome{apply: func(ctx context.Context, tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE messages SET status='draft_ready',draft=?,meeting_title=?,meeting_start=?,meeting_end=?,calendar_note=?,revision=revision+1 WHERE owner_id=? AND id=? AND revision=? AND status='drafting' AND deleted_at IS NULL`, result.Draft, meetingTitle, meetingStart, meetingEnd, calendarNote, j.OwnerID, j.MessageID, j.Revision)
+		res, err := tx.ExecContext(ctx, `UPDATE messages SET status='draft_ready',draft=?,meeting_title=?,meeting_start=?,meeting_end=?,calendar_note=?,revision=revision+1 WHERE owner_id=? AND id=? AND revision=? AND status='drafting' AND deleted_at IS NULL`, draftText, meetingTitle, meetingStart, meetingEnd, calendarNote, j.OwnerID, j.MessageID, j.Revision)
 		if err != nil {
 			return err
 		}
@@ -402,8 +403,11 @@ func (a *App) scheduleMail(ctx context.Context) error {
 	now := a.Jobs.now().Unix()
 	filter := a.Jobs.ownerFilter
 	rows, err := a.Jobs.db.QueryContext(ctx, `SELECT a.owner_id,a.id,a.config_revision,a.sync_interval_seconds,coalesce(s.last_attempt_at,0),coalesce(s.consecutive_errors,0)
-		FROM mail_accounts a JOIN users u ON u.id=a.owner_id LEFT JOIN mail_account_sync_state s ON s.owner_id=a.owner_id AND s.account_id=a.id AND s.folder=a.folder
+		FROM mail_accounts a JOIN users u ON u.id=a.owner_id
+		LEFT JOIN mail_account_sync_state s ON s.owner_id=a.owner_id AND s.account_id=a.id AND s.folder=a.folder
+		LEFT JOIN user_settings st ON st.owner_id=a.owner_id
 		WHERE a.enabled=1 AND a.archived_at IS NULL AND a.imap_host<>'' AND (?='' OR u.login=?)
+		AND coalesce(json_extract(st.automation_json,'$.auto_sync_enabled'),1)<>0
 		AND coalesce(s.last_attempt_at,0)+a.sync_interval_seconds<=?
 		AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=a.owner_id AND j.account_id=a.id AND j.kind='sync' AND j.status IN ('pending','running','retrying'))
 		ORDER BY (SELECT count(*) FROM durable_jobs j WHERE j.owner_id=a.owner_id AND j.status IN ('pending','running','retrying')),coalesce(s.last_attempt_at,0),a.owner_id,a.id LIMIT 200`, filter, filter, now)

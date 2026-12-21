@@ -21,7 +21,6 @@ enum ApiErrorKind {
   invalidResponse,
 }
 
-/// Ошибка API с текстом от сервера и структурированным типом.
 class ApiException implements Exception {
   ApiException(
     this.statusCode,
@@ -47,8 +46,6 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
-/// Токен отмены для длительных запросов (например, long polling), чтобы таймеры
-/// ожидания немедленно освобождались при выходе или закрытии экрана.
 class CancelToken {
   bool _cancelled = false;
   final List<void Function()> _listeners = [];
@@ -73,7 +70,7 @@ class CancelToken {
   }
 }
 
-/// Клиент нашего Go-шлюза. Токен сессии приклеивается к каждому запросу.
+/// Клиент Go-шлюза AI Secretary (Core).
 class ApiClient {
   ApiClient({
     http.Client? httpClient,
@@ -86,11 +83,9 @@ class ApiClient {
   final Duration requestTimeout;
   final Duration longPollTimeout;
 
-  /// Адрес шлюза; можно поменять на экране входа (например, на адрес компа в Wi-Fi)
   String baseUrl;
   String? token;
 
-  /// «192.168.0.10:8080/» → «http://192.168.0.10:8080»
   static String normalizeUrl(String s) {
     var u = s.trim();
     while (u.endsWith('/')) {
@@ -100,7 +95,6 @@ class ApiClient {
     return u;
   }
 
-  /// Вызывается, когда сервер ответил 401: сессия протухла или её закрыли — надо на экран входа
   void Function()? onUnauthorized;
 
   Map<String, String> get _headers => {
@@ -152,18 +146,20 @@ class ApiClient {
     Duration? timeout,
     bool notifyUnauthorized = true,
     CancelToken? cancelToken,
+    Map<String, String>? extraHeaders,
   }) async {
     final uri = Uri.parse('$baseUrl$path');
     final effectiveTimeout = timeout ?? requestTimeout;
+    final headers = {..._headers, ...?extraHeaders};
     final http.Response resp;
     try {
       final encoded = body == null ? null : jsonEncode(body);
       final future = switch (method) {
-        'GET' => _http.get(uri, headers: _headers),
-        'PUT' => _http.put(uri, headers: _headers, body: encoded),
-        'PATCH' => _http.patch(uri, headers: _headers, body: encoded),
-        'DELETE' => _http.delete(uri, headers: _headers, body: encoded),
-        _ => _http.post(uri, headers: _headers, body: encoded),
+        'GET' => _http.get(uri, headers: headers),
+        'PUT' => _http.put(uri, headers: headers, body: encoded),
+        'PATCH' => _http.patch(uri, headers: headers, body: encoded),
+        'DELETE' => _http.delete(uri, headers: headers, body: encoded),
+        _ => _http.post(uri, headers: headers, body: encoded),
       };
       resp = await _awaitWithTimeout(future, effectiveTimeout, cancelToken);
     } on ApiException {
@@ -184,7 +180,6 @@ class ApiClient {
       );
     }
 
-    // Явно UTF-8, иначе кириллица превращается в кракозябры
     final text = utf8.decode(resp.bodyBytes);
     dynamic data;
     if (text.isNotEmpty) {
@@ -229,9 +224,24 @@ class ApiClient {
     return data;
   }
 
-  // --- Вход ---
+  // --- Setup & Auth ---
 
-  /// Возвращает логин; токен запоминается в клиенте
+  Future<SetupStatus> setupStatus() async => SetupStatus.fromJson(
+    await _send('GET', '/api/setup/status', notifyUnauthorized: false)
+        as Map<String, dynamic>,
+  );
+
+  Future<String> setupOwner(String login, String password) async {
+    final data = await _send(
+      'POST',
+      '/api/setup/owner',
+      body: {'login': login, 'password': password},
+      notifyUnauthorized: false,
+    );
+    token = data['token'] as String;
+    return data['login'] as String;
+  }
+
   Future<String> login(String login, String password) async {
     final data = await _send(
       'POST',
@@ -251,9 +261,6 @@ class ApiClient {
           ))['login']
           as String;
 
-  /// Отзывает сессию на сервере. Локальный токен очищается ТОЛЬКО если сервер
-  /// подтвердил отзыв (204/200) или сообщил 401 (сессия уже недействительна).
-  /// При сетевой ошибке, таймауте или 5xx исключение пробрасывается, а токен сохраняется.
   Future<void> logout() async {
     try {
       await _send('POST', '/api/logout', notifyUnauthorized: false);
@@ -267,17 +274,138 @@ class ApiClient {
     }
   }
 
-  // --- Письма ---
+  Future<void> logoutAll() async {
+    await _send('POST', '/api/logout-all', notifyUnauthorized: false);
+    token = null;
+  }
 
-  Future<List<Email>> emails({int limit = 100}) async {
-    final data = await _send('GET', '/api/emails?limit=$limit') as List;
+  Future<List<SessionInfo>> sessions() async {
+    final data = await _send('GET', '/api/sessions') as Map<String, dynamic>;
+    return ((data['sessions'] as List?) ?? const [])
+        .map((e) => SessionInfo.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> revokeSession(int id) async {
+    await _send('DELETE', '/api/sessions/$id');
+  }
+
+  Future<String> changePassword(
+    String currentPassword,
+    String newPassword,
+  ) async {
+    final data =
+        await _send(
+              'POST',
+              '/api/security/change-password',
+              body: {
+                'current_password': currentPassword,
+                'new_password': newPassword,
+              },
+              notifyUnauthorized: false,
+            )
+            as Map<String, dynamic>;
+    token = data['token'] as String;
+    return token!;
+  }
+
+  // --- Settings ---
+
+  Future<UserSettings> settings() async => UserSettings.fromJson(
+    await _send('GET', '/api/settings') as Map<String, dynamic>,
+  );
+
+  Future<UserSettings> updateSettings(Map<String, dynamic> patch) async =>
+      UserSettings.fromJson(
+        await _send('PATCH', '/api/settings', body: patch)
+            as Map<String, dynamic>,
+      );
+
+  // --- Mail Accounts ---
+
+  Future<List<MailAccount>> accounts() async {
+    final data = await _send('GET', '/api/accounts');
+    final list = data is List
+        ? data
+        : (data is Map<String, dynamic> ? data['accounts'] as List? : null) ??
+              const [];
+    return list
+        .map((e) => MailAccount.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<MailAccount> createAccount(Map<String, dynamic> payload) async =>
+      MailAccount.fromJson(
+        await _send('POST', '/api/accounts', body: payload)
+            as Map<String, dynamic>,
+      );
+
+  Future<MailAccount> updateAccount(
+    int id,
+    Map<String, dynamic> payload,
+  ) async => MailAccount.fromJson(
+    await _send('PATCH', '/api/accounts/$id', body: payload)
+        as Map<String, dynamic>,
+  );
+
+  Future<MailAccount> enableAccount(int id) async => MailAccount.fromJson(
+    await _send('POST', '/api/accounts/$id/enable') as Map<String, dynamic>,
+  );
+
+  Future<MailAccount> disableAccount(int id) async => MailAccount.fromJson(
+    await _send('POST', '/api/accounts/$id/disable') as Map<String, dynamic>,
+  );
+
+  Future<MailAccount> setDefaultAccount(int id) async => MailAccount.fromJson(
+    await _send('POST', '/api/accounts/$id/default') as Map<String, dynamic>,
+  );
+
+  Future<MailAccount> archiveAccount(int id) async => MailAccount.fromJson(
+    await _send('POST', '/api/accounts/$id/archive') as Map<String, dynamic>,
+  );
+
+  Future<void> purgeAccount(int id) async {
+    await _send('POST', '/api/accounts/$id/purge', body: {'confirm': true});
+  }
+
+  Future<ConnectionTestResult> testAccount(int id) async =>
+      ConnectionTestResult.fromJson(
+        await _send(
+              'POST',
+              '/api/accounts/$id/test',
+              timeout: const Duration(seconds: 25),
+            )
+            as Map<String, dynamic>,
+      );
+
+  Future<dynamic> triggerAccountSync(int id) =>
+      _send('POST', '/api/accounts/$id/sync');
+
+  // --- Emails ---
+
+  Future<List<Email>> emails({
+    int limit = 100,
+    String? status,
+    String? query,
+    int? accountId,
+  }) async {
+    final params = <String>['limit=$limit'];
+    if (status != null && status.isNotEmpty) {
+      params.add('status=${Uri.encodeQueryComponent(status)}');
+    }
+    if (query != null && query.isNotEmpty) {
+      params.add('q=${Uri.encodeQueryComponent(query)}');
+    }
+    if (accountId != null && accountId > 0) {
+      params.add('account_id=$accountId');
+    }
+    final data = await _send('GET', '/api/emails?${params.join('&')}') as List;
     return data.map((e) => Email.fromJson(e as Map<String, dynamic>)).toList();
   }
 
   Future<Email> email(int uid) async =>
       Email.fromJson(await _send('GET', '/api/emails/$uid'));
 
-  /// Действие над письмом: confirm, reject, redraft, send, skip, calendar
   Future<Email> action(int uid, String action) async {
     final data = await _send('POST', '/api/emails/$uid/$action');
     if (data is Map<String, dynamic> &&
@@ -299,12 +427,10 @@ class ApiClient {
     ),
   );
 
-  /// Получить подписанный сервером предпросмотр отправки с preview_token
   Future<MailPreview> preview(int uid) async => MailPreview.fromJson(
     await _send('GET', '/api/emails/$uid/preview') as Map<String, dynamic>,
   );
 
-  /// Отправить ответ, подтвердив конкретный preview_token от сервера
   Future<Email> send(int uid, String previewToken) async => Email.fromJson(
     await _send(
       'POST',
@@ -313,10 +439,22 @@ class ApiClient {
     ),
   );
 
-  // --- Лента событий ---
+  Future<Email> reconcileMessage(int uid, String resolution) async =>
+      Email.fromJson(
+        await _send(
+              'POST',
+              '/api/emails/$uid/reconcile',
+              body: {'resolution': resolution},
+            )
+            as Map<String, dynamic>,
+      );
 
-  /// События после [after]. Если новых нет, сервер держит запрос до 25 секунд (long polling).
-  /// Без [after] — сразу отвечает номером последнего события: с него и начинаем слушать.
+  Future<void> deleteEmail(int uid) async {
+    await _send('DELETE', '/api/emails/$uid');
+  }
+
+  // --- Outbox Events ---
+
   bool eventsDurable = false;
 
   Future<void> ackEvents(int after) async {
@@ -341,12 +479,169 @@ class ApiClient {
     return (events, (data['last_id'] as num).toInt(), resync);
   }
 
-  // --- Календарь ---
+  Future<List<OutboxDelivery>> deliveries() async {
+    final data =
+        await _send('GET', '/api/events/deliveries') as Map<String, dynamic>;
+    return ((data['deliveries'] as List?) ?? const [])
+        .map((e) => OutboxDelivery.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
 
-  Future<List<CalendarEvent>> calendar() async {
-    final data = await _send('GET', '/api/calendar');
-    return (data['events'] as List)
+  // --- Calendar ---
+
+  Future<List<CalendarEvent>> calendar({String? from, String? to}) async {
+    final q = <String>[];
+    if (from != null && from.isNotEmpty) q.add('from=$from');
+    if (to != null && to.isNotEmpty) q.add('to=$to');
+    final path = q.isEmpty ? '/api/calendar' : '/api/calendar?${q.join('&')}';
+    final data = await _send('GET', path) as Map<String, dynamic>;
+    return ((data['events'] as List?) ?? const [])
         .map((e) => CalendarEvent.fromJson(e as Map<String, dynamic>))
         .toList();
   }
+
+  Future<CalendarEvent> createCalendarEvent({
+    required String title,
+    required String start,
+    required String end,
+    String description = '',
+    bool allowConflicts = false,
+    String? timezone,
+  }) async {
+    final data =
+        await _send(
+              'POST',
+              '/api/calendar/events',
+              timeout: const Duration(seconds: 25),
+              body: {
+                'title': title,
+                'start': start,
+                'end': end,
+                if (description.isNotEmpty) 'description': description,
+                if (allowConflicts) 'allow_conflicts': true,
+                if (timezone != null && timezone.isNotEmpty)
+                  'timezone': timezone,
+              },
+            )
+            as Map<String, dynamic>;
+    return CalendarEvent.fromJson(
+      (data['event'] as Map<String, dynamic>?) ?? data,
+    );
+  }
+
+  Future<CalendarEvent> updateCalendarEvent(
+    String id, {
+    required String title,
+    required String start,
+    required String end,
+    String description = '',
+    int? expectedRevision,
+    bool allowConflicts = false,
+  }) async {
+    final data =
+        await _send(
+              'PATCH',
+              '/api/calendar/events/${Uri.encodeComponent(id)}',
+              timeout: const Duration(seconds: 25),
+              body: {
+                'title': title,
+                'start': start,
+                'end': end,
+                'description': description,
+                'expected_revision': ?expectedRevision,
+                if (allowConflicts) 'allow_conflicts': true,
+              },
+            )
+            as Map<String, dynamic>;
+    return CalendarEvent.fromJson(
+      (data['event'] as Map<String, dynamic>?) ?? data,
+    );
+  }
+
+  Future<void> deleteCalendarEvent(String id) async {
+    await _send(
+      'DELETE',
+      '/api/calendar/events/${Uri.encodeComponent(id)}',
+      timeout: const Duration(seconds: 25),
+    );
+  }
+
+  Future<CalendarConflictResult> checkCalendarConflicts({
+    required String start,
+    required String end,
+    String? excludeEventId,
+  }) async => CalendarConflictResult.fromJson(
+    await _send(
+          'POST',
+          '/api/calendar/conflicts',
+          body: {
+            'start': start,
+            'end': end,
+            if (excludeEventId != null && excludeEventId.isNotEmpty)
+              'exclude_event_id': excludeEventId,
+          },
+        )
+        as Map<String, dynamic>,
+  );
+
+  Future<List<FreeSlot>> findFreeSlots({
+    required String date,
+    int durationMinutes = 60,
+  }) async {
+    final data =
+        await _send(
+              'GET',
+              '/api/calendar/free-slots?date=$date&duration_minutes=$durationMinutes',
+            )
+            as Map<String, dynamic>;
+    return ((data['slots'] as List?) ?? const [])
+        .map((e) => FreeSlot.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  // --- Durable Jobs ---
+
+  Future<JobsSnapshot> jobs({String? status}) async {
+    final path = status != null && status.isNotEmpty
+        ? '/api/jobs?status=$status'
+        : '/api/jobs';
+    return JobsSnapshot.fromJson(
+      await _send('GET', path) as Map<String, dynamic>,
+    );
+  }
+
+  Future<(DurableJob, List<JobAttempt>)> jobDetail(int id) async {
+    final data = await _send('GET', '/api/jobs/$id') as Map<String, dynamic>;
+    final job = DurableJob.fromJson(data['job'] as Map<String, dynamic>);
+    final attempts = ((data['attempts'] as List?) ?? const [])
+        .map((e) => JobAttempt.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return (job, attempts);
+  }
+
+  Future<List<WorkerInfo>> workers() async {
+    final data =
+        await _send('GET', '/api/jobs/workers') as Map<String, dynamic>;
+    return ((data['workers'] as List?) ?? const [])
+        .map((e) => WorkerInfo.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> cancelJob(int id) async {
+    await _send('POST', '/api/jobs/$id/cancel');
+  }
+
+  // --- System & Backup ---
+
+  Future<Map<String, String>> systemStatus() async {
+    final data = await _send('GET', '/api/status') as Map<String, dynamic>;
+    return {for (final e in data.entries) e.key: e.value.toString()};
+  }
+
+  Future<BackupStatus> backupStatus() async => BackupStatus.fromJson(
+    await _send('GET', '/api/backup/status') as Map<String, dynamic>,
+  );
+
+  Future<Map<String, dynamic>> backupExport() async =>
+      await _send('GET', '/api/backup/export') as Map<String, dynamic>;
 }

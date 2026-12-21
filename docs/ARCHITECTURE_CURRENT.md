@@ -1,73 +1,47 @@
-# Как устроен ИИ-секретарь сегодня
+# Как устроен ИИ-секретарь сегодня (v0.5.0)
 
-Срез fe0b9d6 от 14.12.2026. Ниже показаны связи исходного кода и значения по умолчанию. Фактические адреса и секреты владельца не требуются. Результаты запусков приведены в [аудите](AUDIT.md).
+Актуальный срез ветки `feature/v0.5.0-user-flow-settings` поверх проверенного `review/v0.4.0` (`6df0a2e`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
 
 ```mermaid
 flowchart LR
-  UI[Flutter Web / Android / Windows] -->|REST + long polling| G
-  subgraph G[Go gateway, один процесс]
-    API[HTTP :8080] --> A[App]
-    T[Telegram polling] --> A
-    I[IMAP intake] --> H[EventHub]
-    A --> H
-    H --> API
-    A --> T
-    I --> T
+  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + DraftStore + 14 Settings)"] -->|REST + Outbox cursor/ACK| Core
+  subgraph Core["go-gateway (Core Go :8080, SQLite v9 WAL)"]
+    API["Owner-scoped REST API\n(Auth, Setup, Mail, Calendar, Accounts, Jobs, Settings, Backup)"] --> DB[("secretary.db (v9)\ndurable_jobs / outbox / messages / accounts / sessions / user_settings")]
+    Sched["Multi-User Scheduler\n(fair per-owner, auto_sync_enabled)"] --> DB
+    Workers["Durable Workers\n(atomic lease + fencing + heartbeat + DLQ)"] <--> DB
   end
-  T <--> TG[Telegram Bot API]
-  I --> IN[IMAP TLS]
-  I --> O[Ollama :11434]
-  I --> DB[(secretary.db)]
-  A --> DB
-  API --> DB
-  A --> S[SMTP или Gmail API]
-  A -->|POST /draft| P[FastAPI :8090]
-  P --> O
-  P -->|MCP find_free_slots| C[Go calendar-mcp :8095]
-  A -->|MCP list_events / create_event| C
-  C --> D[(calendar.db или Google Calendar)]
+  Workers -->|HMAC + nonce + owner scope| Cal["calendar-mcp (Go :8095)\ninternal network only"]
+  Cal --> CalDB[("calendar.db (v2)\nowner-scoped events")]
+  Workers -->|"POST /draft/scoped (no secrets)"| Agent["agent (FastAPI :8090)\ndirect Ollama SDK, no orjson"]
+  Agent --> Ollama["Ollama :11434 (host)"]
+  Workers -.->|"opt-in SSRF-guarded"| Mail["IMAP / SMTP"]
 ```
 
-## Границы и исполнение
+## Границы доверия и микросервисы
 
-- **go-gateway** — один пакет main и бинарник. main.go:65–170 обрабатывает CLI, читает обязательный .env, открывает БД, восстанавливает статусы, выбирает отправителя, подключает уведомители и запускает горутины API и бота. Главный цикл занят IMAP. Упавший HTTP listener только пишет лог. Обязательные зависимости режима gmail_api проверяются ещё до API.
-- **agent** — отдельный Python-процесс. server.py загружает окружение до импорта графа, проверяет служебный Bearer, принимает POST /draft через FastAPI и возвращает результат синхронно. GET /health статичен. Собственной БД нет. Uvicorn запускается отдельно, порт 8090 ожидает шлюз.
-- **calendar-mcp** — отдельный Go-процесс. main.go поднимает Streamable HTTP на /mcp с общим ключом. tools.go регистрирует now, list_events, find_free_slots, create_event и delete_event. calendar.go определяет интерфейс и расчёт окон. SQLite хранит Unix-время, выбирает пересечения на полуоткрытых интервалах. Альтернатива google-calendar.go поддерживает постраничную выборку, преобразование времени и запись через OAuth. Выбирается один backend при старте.
-- **app** — единый Dart-код. main.dart управляет сессией, api.dart — JSON/HTTP, models.dart и ui.dart — отображением данных. StatefulWidget и setState на экранах входа, списка, письма, календаря. live.dart раздаёт события broadcast-потоком. notifications.dart подключает локальные уведомления. web — загрузчик, manifest и иконки. Android — Gradle Kotlin DSL, Activity, манифесты и ресурсы. Windows — CMake и C++ runner. Отдельного JS-фронтенда и iOS-цели нет.
+- **`go-gateway` (Core, единый владелец бизнес-состояния и сессий):**
+  - Управляет пользователями, сессиями с `device_label` и отзывом (`GET/DELETE /api/sessions`, `POST /api/security/change-password`, `POST /api/logout-all`), первичным созданием владельца (`POST /api/setup/owner` при пустой БД).
+  - Владеет транзакционной схемой SQLite `v9` (`PRAGMA user_version = 9`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
+  - Выполняет фоновые операции через `durable_jobs` и `job_attempts` с атомарным захватом lease, heartbeat, fencing старых воркеров, backoff с jitter, отменой и DLQ.
+  - Публикует owner-scoped события в `outbox_events` / `outbox_deliveries` в тех же транзакциях, применяя `notifications.enabled`, `urgent_only` и `quiet_hours` в IANA часовом поясе владельца.
+  - Шифрует учётные данные почтовых аккаунтов (AES-256-GCM с `MAIL_CREDENTIALS_KEY`), применяет SSRF-защиту и никогда не передаёт почтовые секреты в Agent, Calendar MCP или UI.
+  - Требует подписанный `preview_token` с ограниченным сроком действия для каждой отправки письма (`require_send_confirmation` неизменяемо `true`); при неопределённом исходе (`send_unknown`) блокирует повтор до ручной сверки владельцем (`POST /api/emails/{id}/reconcile`).
+- **`calendar-mcp` (изолированный Go-микросервис календаря, SQLite `v2`):**
+  - Доступен только из внутренней Docker-сети (`calendar_internal`, без публикации портов на хост) и принимает запросы от Core с HMAC-подписью, TTL, replay-защитой (nonce) и проверкой межсервисных scopes.
+  - Изолирует все операции (`list`, `create`, `update`, `delete`, `conflicts`, `free_slots`) по доверенному `owner_id`; исторические записи без владельца не присваиваются автоматически и переводятся только операторским `adopt-legacy` с подтверждённым манифестом.
+- **`agent` (Python FastAPI :8090):**
+  - Не имеет БД, почтовых секретов и сетевого доступа к Calendar MCP; принимает только `POST /draft/scoped` с `extra="forbid"`, валидируя IANA timezone, язык (`ru`/`en`), тон ответа (`reply_tone`) и флаг `extract_meetings`.
+  - Работает напрямую через `ollama==0.6.3` без `LangGraph`/`LangChain`/`orjson`.
+- **`app` (Flutter Web / Desktop / Android):**
+  - `SecretaryApp` загружает серверные `UserSettings` до монтирования `WorkspaceShell`, управляя живой темой (`light`/`dark`/`system`) и локалью (`ru`/`en`), различая `401` и сетевые сбои.
+  - `WorkspaceShell` обеспечивает адаптивную навигацию (боковая панель `>= 840px` / нижняя панель `< 840px`), 5-шаговый мастер настройки `OnboardingScreen`, разделы `EmailsScreen`/`EmailScreen` (с персистентным `DraftStore`), `CalendarScreen` (CRUD + конфликты/слоты), `AccountsScreen`, `JobsScreen` (монитор Durable Jobs/Outbox) и `SettingsScreen` (14 категорий).
 
-## Данные и жизненный цикл
+## Схемы данных
 
-| Хранилище | Структура и граница |
-|---|---|
-| gateway, SQLite WAL | storage.go:49–106, auth.go:35–49. Одно соединение, busy timeout 5 с. users, sessions с привязкой к пользователю, emails и processed_uids с общим uid. Текст, совет, черновик и одна встреча в строке письма. |
-| calendar, SQLite WAL | sqlite_calendar.go:18–48. events с текстовым id, названием, описанием и границами. Google заменяет локальную реализацию, двусторонней синхронизации между ними нет. |
-| Память gateway | Guard хранит часовые счётчики, EventHub — 200 событий, Telegram — offset. Здесь же лимитеры и горутины действий. После рестарта эта часть состояния теряется. |
-| Клиент и файловая система | SharedPreferences для URL и сессии. Локальные файлы OAuth у Go-процессов. CLI gmail-auth и google-auth используют loopback. Личные файлы не нужны для тестов. |
+| Хранилище | Версия | Основные таблицы и гарантии |
+|---|---|---|
+| Core SQLite (`secretary.db`) | **v9** | `users`, `sessions` (+`device_label`), `user_settings` (+`display_name`, `theme_mode`, `onboarding_completed`, `automation_json`), `mail_accounts`, `messages`, `durable_jobs`, `job_attempts`, `durable_workers`, `outbox_events`, `outbox_deliveries`, `idempotency_keys`, legacy `emails`/`processed_uids` (сохранены без удаления). |
+| Calendar SQLite (`calendar.db`) | **v2** | `events` (с `owner_id`, IANA timezone, revision, source/source_ref, идемпотентностью), `legacy_adoptions`. |
+| Клиент (`SharedPreferences`) | — | URL сервера, токен сессии (см. риск `R33-R03`), персистентные курсоры/ACK Outbox и локальные черновики `DraftStore` с ключом `(baseUrl, login, uid)`. |
 
-DDL выполняется на старте. Добавление полей emails идёт через ALTER с распознаванием текста duplicate column. Перенос emails.json и processed_uids.json заканчивается переименованием в .migrated. Версий схемы, отдельного мигратора и проверки полноты нет. calendar создаёт таблицу при открытии. Схема восстановлена из кода и новой БД, состояние рабочих БД не проверялось.
-
-### От письма до решения
-
-1. main.go:157–270 отбирает непрочитанные INBOX, исключает известные UID, сортирует, берёт до 20 и первые 512 КиБ через BODY.PEEK. При остатке повтор через 3 с, обычно через 2 минуты. Тело разбирается через net/mail, multipart, quoted-printable, base64 и упрощённую очистку HTML.
-2. intake.go:192–268 очищает текст, сокращает до 4000 рун, проверяет Guard. Спам сохраняется отдельно. Для остальных ollama.go:125–180 вызывает /api/chat дважды с JSON-схемами, температурой 0 и таймаутом 3 минуты на HTTP-вызов. Решение дополняют правила injection.go. До успешного анализа обычное письмо в списке отсутствует.
-3. Сохранение, событие, возможное сообщение Telegram и отметка UID выполняются последовательно. Бот принимает команды /start, /help, /pending и callback. API и бот используют одни методы actions.go. Флаг requires_confirmation влияет на представление/оповещение, сам по себе отправку не запускает.
-4. API защищает сессией /api/me, logout, emails, emails/{uid}, calendar и events. Публичны login и health. Пользователи создаются CLI. Быстрые действия возвращают 200, длительные 202, конфликт состояния 409. Нельзя трактовать 202 как подтверждение доставки.
-
-| Команда | Переход по actions.go:96–239 |
-|---|---|
-| confirm / reject | pending → drafting либо rejected |
-| redraft / skip | draft_ready или draft_failed → drafting либо skipped |
-| результат агента | drafting → draft_ready либо draft_failed |
-| draft / send | редактирование в draft_ready либо переход в sending → sent или обратно в draft_ready |
-| not_spam | spam → pending |
-| calendar | отдельное поле calendar_event_id, пусто → adding → id или пусто. Статус письма не меняется. |
-
-Переходы защищены условными UPDATE. При перезапуске drafting становится draft_failed, sending возвращается в draft_ready, adding очищается. Внешний эффект в SQLite-транзакцию не входит.
-
-### Черновик и обратная связь
-
-agent.go ждёт до 5 минут. graph.py последовательно извлекает встречу, запрашивает свободное время, пишет ответ и проверяет его правилами. До трёх генераций, температура 0,7. meeting.py сопоставляет время с текстом, подготавливает даты на 14 дней и вызывает MCP из кода. При недоступности календаря граф может продолжить без данных о занятости. Создание события вызывается отдельно из шлюза. SMTP и Gmail API используют общий composeReply, получатель берётся из From.
-
-GET /api/events без after возвращает текущий номер, с after ждёт до 25 с. До трёх ожидающих запросов на пользователя. Клиент отслеживает снижение номера при рестарте, повторяет запрос после ошибки через 5 с, обновляет список раз в минуту и занятую карточку через 2 с. Оповещения зависят от живого клиента. Постоянная история операций и мониторинг инфраструктуры отсутствуют.
-
-[Целевая схема](ARCHITECTURE_TARGET.md) · [Пользовательские сценарии](USER_FLOW.md)
+[Выпуск v0.5.0](RELEASE_V0.5.0.md) · [Архитектура очередей](ARCHITECTURE_DURABLE_JOBS.md) · [Эксплуатация](OPERATIONS_QUEUE.md) · [Целевая схема](ARCHITECTURE_TARGET.md)

@@ -3,25 +3,32 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../draft_store.dart';
+import '../l10n.dart';
 import '../live.dart';
 import '../models.dart';
 import '../ui.dart';
 
-/// Одно письмо: текст, совет секретаря, календарь, черновик (можно поправить руками)
-/// и кнопки внизу экрана — всегда под пальцем.
-/// Обновляется само: по ленте событий (если она есть) и раз в 2 секунды, пока сервер
-/// пишет черновик или отправляет.
+/// Детальный экран письма: отправитель, используемый аккаунт, статус ИИ-анализа,
+/// извлечённая встреча, редактор черновика с локальным автосохранением и контролем версий,
+/// подтверждение отправки и восстановление send_unknown.
 class EmailScreen extends StatefulWidget {
   const EmailScreen({
     super.key,
     required this.api,
     required this.uid,
+    this.login = '',
     this.live,
+    this.settings,
+    this.accounts = const [],
   });
 
   final ApiClient api;
   final int uid;
+  final String login;
   final LiveUpdates? live;
+  final UserSettings? settings;
+  final List<MailAccount> accounts;
 
   @override
   State<EmailScreen> createState() => _EmailScreenState();
@@ -31,15 +38,18 @@ class _EmailScreenState extends State<EmailScreen> {
   final _draft = TextEditingController();
   Email? _email;
   String? _error;
-  bool _working = false; // ждём ответа на нажатую кнопку
+  bool _working = false;
+  bool _showManualDraft = false;
+  bool _restoredLocalDraft = false;
   Timer? _poll;
+  Timer? _autosaveTimer;
   StreamSubscription<AppEvent>? _events;
 
   @override
   void initState() {
     super.initState();
+    _draft.addListener(_onDraftChanged);
     _load();
-    // Письмо поменялось (черновик готов, нажали кнопку в Telegram…) — перечитываем сразу
     _events = widget.live?.stream.listen((e) {
       if (e.uid == widget.uid || e.type == 'resync') _load();
     });
@@ -48,35 +58,75 @@ class _EmailScreenState extends State<EmailScreen> {
   @override
   void dispose() {
     _poll?.cancel();
+    _autosaveTimer?.cancel();
     _events?.cancel();
+    _draft.removeListener(_onDraftChanged);
     _draft.dispose();
     super.dispose();
   }
 
+  S get _s => S.fromLanguage(widget.settings?.language);
+
+  void _onDraftChanged() {
+    if (_email == null) return;
+    _autosaveTimer?.cancel();
+    if (_draftEdited) {
+      _autosaveTimer = Timer(const Duration(milliseconds: 350), () {
+        DraftStore.save(
+          widget.api.baseUrl,
+          widget.login,
+          widget.uid,
+          _draft.text,
+        );
+      });
+    }
+    if (mounted) setState(() {});
+  }
+
   Future<void> _load() async {
     try {
-      _apply(await widget.api.email(widget.uid));
+      final fetched = await widget.api.email(widget.uid);
+      String? localDraft;
+      if (_email == null && widget.login.isNotEmpty) {
+        localDraft = await DraftStore.load(
+          widget.api.baseUrl,
+          widget.login,
+          widget.uid,
+        );
+      }
+      _apply(fetched, restoredLocalDraft: localDraft);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     }
   }
 
-  /// Показать свежую версию письма и решить, нужно ли дальше её перечитывать
-  void _apply(Email e, {bool replaceDraft = false}) {
+  void _apply(
+    Email e, {
+    bool replaceDraft = false,
+    String? restoredLocalDraft,
+  }) {
     if (!mounted || (_email != null && e.revision < _email!.revision)) return;
     final preserveDraft =
-        !replaceDraft && _draftEdited && e.status == 'draft_ready';
+        !replaceDraft &&
+        _draftEdited &&
+        (e.status == 'draft_ready' || e.status == 'pending');
     final before = _email?.status;
     final draftChanged = e.draft != _email?.draft;
 
-    // Фоновая работа закончилась — говорим, чем:
-    // иначе неудачная отправка выглядит как «ничего не произошло»
     final result = switch ((before, e.status)) {
-      ('sending', 'sent') => 'Ответ отправлен',
-      ('sending', 'send_unknown') =>
+      ('sending', 'sent') => _s.t('Ответ отправлен', 'Reply sent'),
+      ('sending', 'send_unknown') => _s.t(
         'Исход отправки неизвестен — проверь почту перед повтором',
-      ('sending', 'draft_ready') => 'Не удалось отправить — попробуй ещё раз',
-      ('drafting', 'draft_failed') => 'Черновик не получился — можно повторить',
+        'Send outcome unknown — check Sent folder before retrying',
+      ),
+      ('sending', 'draft_ready') => _s.t(
+        'Не удалось отправить — попробуй ещё раз',
+        'Failed to send — please try again',
+      ),
+      ('drafting', 'draft_failed') => _s.t(
+        'Черновик не получился — можно повторить',
+        'Draft generation failed — you can retry',
+      ),
       _ => null,
     };
     if (result != null) _toast(result);
@@ -84,9 +134,24 @@ class _EmailScreenState extends State<EmailScreen> {
     setState(() {
       _email = e;
       _error = null;
+      if (e.status == 'sent' || e.status == 'sending') {
+        _showManualDraft = false;
+      }
     });
-    // Правки пользователя не затираем, пока черновик не сменился на сервере
-    if (replaceDraft || (draftChanged && !preserveDraft)) _draft.text = e.draft;
+
+    if (restoredLocalDraft != null &&
+        restoredLocalDraft.trim().isNotEmpty &&
+        restoredLocalDraft.trim() != e.draft.trim() &&
+        const {'pending', 'draft_ready', 'draft_failed'}.contains(e.status)) {
+      _draft.text = restoredLocalDraft;
+      setState(() {
+        _showManualDraft = true;
+        _restoredLocalDraft = true;
+      });
+    } else if (replaceDraft || (draftChanged && !preserveDraft)) {
+      _draft.text = e.draft;
+      _restoredLocalDraft = false;
+    }
 
     _poll?.cancel();
     if (e.busy) {
@@ -109,7 +174,7 @@ class _EmailScreenState extends State<EmailScreen> {
       if (mounted) {
         _toast(e.message);
         _load();
-      } // 409 — значит, письмо уже в другом статусе: покажем актуальный
+      }
       return false;
     } finally {
       if (mounted) setState(() => _working = false);
@@ -121,6 +186,14 @@ class _EmailScreenState extends State<EmailScreen> {
   bool get _draftEdited =>
       _email != null && _draft.text.trim() != _email!.draft.trim();
 
+  MailAccount? _findAccount(int accountId) {
+    if (accountId <= 0) return null;
+    for (final a in widget.accounts) {
+      if (a.id == accountId) return a;
+    }
+    return null;
+  }
+
   Future<bool> _ask(String title, String text, String yes) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -130,7 +203,7 @@ class _EmailScreenState extends State<EmailScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
+            child: Text(_s.cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -142,18 +215,41 @@ class _EmailScreenState extends State<EmailScreen> {
     return ok == true;
   }
 
+  Future<void> _saveDraftOnly() async {
+    final e = _email;
+    if (e == null || _draft.text.trim().isEmpty) return;
+    setState(() => _working = true);
+    try {
+      final saved = await widget.api.editDraft(
+        e.uid,
+        _draft.text,
+        expectedRevision: e.revision,
+      );
+      await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
+      _apply(saved, replaceDraft: true);
+      if (mounted) _toast(_s.t('Черновик сохранён', 'Draft saved'));
+    } on ApiException catch (err) {
+      if (mounted) {
+        _toast(err.message);
+        _load();
+      }
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
   Future<void> _send() async {
     final e = _email!;
     setState(() => _working = true);
     MailPreview preview;
     try {
       if (_draftEdited) {
-        // Сначала сохраняем правки — сервер пересчитает ревизию и токен предпросмотра
         final saved = await widget.api.editDraft(
           e.uid,
           _draft.text,
           expectedRevision: e.revision,
         );
+        await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
         _apply(saved, replaceDraft: true);
       }
       preview = await widget.api.preview(e.uid);
@@ -168,47 +264,93 @@ class _EmailScreenState extends State<EmailScreen> {
     }
     if (!mounted) return;
     if (preview.previewToken.isEmpty) {
-      _toast('Сервер не вернул токен предпросмотра');
+      _toast(
+        _s.t(
+          'Сервер не вернул токен предпросмотра',
+          'Server did not return a preview token',
+        ),
+      );
       return;
     }
 
     final details = [
-      if (preview.from.isNotEmpty) 'От: ${preview.from}',
-      'Кому: ${preview.to}',
-      if (preview.subject.isNotEmpty) 'Тема: ${preview.subject}',
+      if (preview.from.isNotEmpty) '${_s.t("От", "From")}: ${preview.from}',
+      '${_s.t("Кому", "To")}: ${preview.to}',
+      if (preview.subject.isNotEmpty)
+        '${_s.t("Тема", "Subject")}: ${preview.subject}',
       '',
       preview.draft,
     ].join('\n');
 
-    final ok = await _ask('Отправить ответ?', details, 'Отправить');
+    final ok = await _ask(
+      _s.t('Отправить ответ?', 'Send reply?'),
+      details,
+      _s.t('Отправить', 'Send'),
+    );
     if (!ok || !mounted) return;
 
-    await _run(() => widget.api.send(e.uid, preview.previewToken));
+    final sent = await _run(() => widget.api.send(e.uid, preview.previewToken));
+    if (sent) {
+      await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
+    }
   }
 
   Future<void> _redraft() async {
     if (_draftEdited &&
         !await _ask(
-          'Переписать черновик?',
-          'Твои правки пропадут — агент напишет новый вариант.',
-          'Переписать',
+          _s.t('Переписать черновик?', 'Regenerate draft?'),
+          _s.t(
+            'Твои правки пропадут — агент напишет новый вариант.',
+            'Your local edits will be replaced with a new AI draft.',
+          ),
+          _s.t('Переписать', 'Regenerate'),
         )) {
       return;
     }
+    await DraftStore.clear(widget.api.baseUrl, widget.login, widget.uid);
     _act('redraft');
   }
 
   Future<void> _addToCalendar() async {
     final ok = await _run(() => widget.api.action(widget.uid, 'calendar'));
     if (!mounted || !ok) return;
-    _toast('Добавлено в календарь');
+    _toast(_s.t('Добавлено в календарь', 'Added to calendar'));
+  }
+
+  Future<void> _reconcile(String resolution) async {
+    final ok = await _ask(
+      resolution == 'sent'
+          ? _s.t('Подтвердить, что письмо ушло?', 'Mark as sent?')
+          : _s.t('Вернуть к черновику?', 'Return to draft?'),
+      resolution == 'sent'
+          ? _s.t(
+              'Выберите этот вариант, только если вы проверили папку «Отправленные» и письмо действительно отправлено.',
+              'Only confirm this after verifying in your Sent folder that the message was delivered.',
+            )
+          : _s.t(
+              'Письмо вернётся в статус «Черновик готов», и вы сможете отправить его заново.',
+              'Message will return to Draft Ready so you can review and send again.',
+            ),
+      _s.t('Подтвердить', 'Confirm'),
+    );
+    if (!ok || !mounted) return;
+    await _run(() => widget.api.reconcileMessage(widget.uid, resolution));
   }
 
   @override
   Widget build(BuildContext context) {
     final e = _email;
     return Scaffold(
-      appBar: AppBar(),
+      appBar: AppBar(
+        actions: [
+          if (e != null)
+            IconButton(
+              tooltip: _s.refresh,
+              icon: const Icon(Icons.refresh, size: 20),
+              onPressed: _load,
+            ),
+        ],
+      ),
       body: e == null
           ? Center(
               child: _error != null
@@ -217,42 +359,83 @@ class _EmailScreenState extends State<EmailScreen> {
                       title: _error!,
                       action: TextButton(
                         onPressed: _load,
-                        child: const Text('Повторить'),
+                        child: Text(_s.retry),
                       ),
                     )
                   : const CircularProgressIndicator(),
             )
           : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
               children: [
                 _header(e),
                 if (e.suspicious) ...[
                   const SizedBox(height: 12),
                   _suspiciousBanner(e),
                 ],
+                if (e.status == 'send_unknown') ...[
+                  const SizedBox(height: 12),
+                  _sendUnknownBanner(),
+                ],
                 const SizedBox(height: 12),
                 SectionCard(
                   icon: Icons.mail_outline,
-                  title: 'Письмо',
+                  title: _s.t('Письмо', 'Message'),
                   child: SelectableText(
-                    e.body.trim().isEmpty ? '(пустое письмо)' : e.body.trim(),
-                    style: Theme.of(context).textTheme.bodyLarge
-                        ?.copyWith(height: 1.4),
+                    e.body.trim().isEmpty
+                        ? _s.t('(пустое письмо)', '(empty message)')
+                        : e.body.trim(),
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodyLarge?.copyWith(height: 1.45),
                   ),
                 ),
-                if (e.suggestedAction.isNotEmpty) ...[
+                if (e.suggestedAction.isNotEmpty ||
+                    e.analysisStatus == 'pending' ||
+                    e.analysisStatus == 'failed') ...[
                   const SizedBox(height: 12),
                   SectionCard(
                     icon: Icons.auto_awesome,
-                    title: 'Секретарь советует',
-                    child: Text(e.suggestedAction),
+                    title: _s.t('Секретарь советует', 'AI Recommendation'),
+                    trailing: Pill(
+                      label: e.analysisStatus == 'pending'
+                          ? _s.t('Анализ…', 'Analyzing…')
+                          : (e.analysisStatus == 'failed'
+                                ? _s.t('Ошибка ИИ', 'AI error')
+                                : _s.t('Готово', 'Analyzed')),
+                      bg: statusColors(
+                        context,
+                        e.analysisStatus == 'done'
+                            ? 'ok'
+                            : (e.analysisStatus == 'failed'
+                                  ? 'error'
+                                  : 'pending'),
+                      ).$1,
+                      fg: statusColors(
+                        context,
+                        e.analysisStatus == 'done'
+                            ? 'ok'
+                            : (e.analysisStatus == 'failed'
+                                  ? 'error'
+                                  : 'pending'),
+                      ).$2,
+                    ),
+                    child: Text(
+                      e.suggestedAction.isNotEmpty
+                          ? e.suggestedAction
+                          : _s.t(
+                              'Письмо в очереди на локальный ИИ-анализ.',
+                              'Message is queued for local AI analysis.',
+                            ),
+                    ),
                   ),
                 ],
                 if (e.calendarNote.isNotEmpty || e.meetingStart.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   _calendar(e),
                 ],
-                if (e.draft.isNotEmpty || e.status == 'draft_ready') ...[
+                if (e.draft.isNotEmpty ||
+                    e.status == 'draft_ready' ||
+                    _showManualDraft) ...[
                   const SizedBox(height: 12),
                   _draftEditor(e),
                 ],
@@ -265,13 +448,15 @@ class _EmailScreenState extends State<EmailScreen> {
   Widget _header(Email e) {
     final theme = Theme.of(context);
     final s = theme.colorScheme;
+    final account = _findAccount(e.accountId);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          e.subject.isEmpty ? '(без темы)' : e.subject,
+          e.subject.isEmpty ? _s.t('(без темы)', '(no subject)') : e.subject,
           style: theme.textTheme.headlineSmall?.copyWith(
             fontWeight: FontWeight.w700,
+            letterSpacing: -0.3,
           ),
         ),
         const SizedBox(height: 8),
@@ -279,8 +464,24 @@ class _EmailScreenState extends State<EmailScreen> {
           spacing: 6,
           runSpacing: 6,
           children: [
-            StatusPill(e.status),
-            if (e.urgency == 'высокая') const UrgentPill(),
+            StatusPill(e.status, isEn: _s.isEn),
+            if (e.isUrgent) UrgentPill(isEn: _s.isEn),
+            if (account != null)
+              Pill(
+                label: '${_s.t("Аккаунт", "Account")}: ${account.label}',
+                bg: s.surfaceContainerHighest,
+                fg: s.onSurfaceVariant,
+                leading: Icon(
+                  Icons.alternate_email,
+                  size: 11,
+                  color: s.onSurfaceVariant,
+                ),
+              ),
+            Pill(
+              label: 'v${e.revision}',
+              bg: s.surfaceContainerHigh,
+              fg: s.onSurfaceVariant,
+            ),
           ],
         ),
         const SizedBox(height: 14),
@@ -316,18 +517,55 @@ class _EmailScreenState extends State<EmailScreen> {
     );
   }
 
+  Widget _sendUnknownBanner() {
+    return SectionCard(
+      icon: Icons.warning_amber_rounded,
+      title: _s.t('Исход отправки не подтверждён', 'Send outcome uncertain'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _s.t(
+              'Соединение прервалось после передачи письма на SMTP. Чтобы не отправить дубликат, повторная отправка заблокирована. Проверьте папку «Отправленные» и выберите фактический статус:',
+              'Connection dropped after SMTP dispatch. Auto-retry is blocked to prevent duplicate mail. Check your Sent folder and confirm the actual state:',
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonal(
+                onPressed: _working ? null : () => _reconcile('sent'),
+                child: Text(
+                  _s.t('Письмо ушло (Отправлено)', 'Already sent'),
+                ),
+              ),
+              OutlinedButton(
+                onPressed: _working ? null : () => _reconcile('draft_ready'),
+                child: Text(
+                  _s.t('Не ушло (Вернуть черновик)', 'Not sent (Return to draft)'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _suspiciousBanner(Email e) {
-    final s = Theme.of(context).colorScheme;
+    final (bg, fg) = statusColors(context, 'error');
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: s.errorContainer,
-        borderRadius: BorderRadius.circular(18),
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.gpp_maybe, color: s.onErrorContainer),
+          Icon(Icons.gpp_maybe, color: fg),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -335,20 +573,20 @@ class _EmailScreenState extends State<EmailScreen> {
               children: [
                 Text(
                   e.status == 'spam'
-                      ? 'Приглушено как спам'
-                      : 'Похоже на мошенничество',
-                  style: TextStyle(
-                    color: s.onErrorContainer,
-                    fontWeight: FontWeight.w700,
-                  ),
+                      ? _s.t('Приглушено как спам', 'Muted as spam')
+                      : _s.t('Похоже на мошенничество', 'Potential phishing / fraud'),
+                  style: TextStyle(color: fg, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 4),
                 Text(
                   [
                     if (e.suspicionReason.isNotEmpty) e.suspicionReason,
-                    'Не переходи по ссылкам и ничего не отправляй, пока не проверишь.',
+                    _s.t(
+                      'Не переходи по ссылкам и ничего не отправляй, пока не проверишь.',
+                      'Do not follow links or send money/data until verified.',
+                    ),
                   ].join('\n'),
-                  style: TextStyle(color: s.onErrorContainer),
+                  style: TextStyle(color: fg),
                 ),
               ],
             ),
@@ -367,7 +605,7 @@ class _EmailScreenState extends State<EmailScreen> {
 
     return SectionCard(
       icon: Icons.event_outlined,
-      title: 'Календарь',
+      title: _s.t('Календарь и встреча', 'Calendar & Meeting'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -375,8 +613,8 @@ class _EmailScreenState extends State<EmailScreen> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: s.primaryContainer.withValues(alpha: 0.5),
-                borderRadius: BorderRadius.circular(12),
+                color: s.primaryContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
               ),
               child: Row(
                 children: [
@@ -387,7 +625,9 @@ class _EmailScreenState extends State<EmailScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          e.meetingTitle.isEmpty ? 'Встреча' : e.meetingTitle,
+                          e.meetingTitle.isEmpty
+                              ? _s.t('Встреча', 'Meeting')
+                              : e.meetingTitle,
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         Text(
@@ -399,26 +639,29 @@ class _EmailScreenState extends State<EmailScreen> {
                     ),
                   ),
                   if (inCalendar)
-                    Icon(Icons.check_circle, color: s.primary, size: 22),
+                    Pill(
+                      label: _s.t('В календаре', 'In calendar'),
+                      bg: statusColors(context, 'ok').$1,
+                      fg: statusColors(context, 'ok').$2,
+                    ),
                 ],
               ),
             ),
           if (e.calendarNote.isNotEmpty) ...[
-            if (start != null) const SizedBox(height: 10),
-            Text(e.calendarNote),
-          ],
-          if (inCalendar) ...[
-            const SizedBox(height: 8),
+            if (start != null) const SizedBox(height: 8),
             Text(
-              '✅ Уже в календаре',
-              style: TextStyle(color: s.primary, fontWeight: FontWeight.w600),
+              e.calendarNote,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: s.onSurfaceVariant,
+              ),
             ),
-          ] else if (e.canAddToCalendar) ...[
-            const SizedBox(height: 12),
+          ],
+          if (e.canAddToCalendar) ...[
+            const SizedBox(height: 10),
             FilledButton.tonalIcon(
               onPressed: _working ? null : _addToCalendar,
-              icon: const Icon(Icons.event_available),
-              label: const Text('В календарь'),
+              icon: const Icon(Icons.event_available, size: 18),
+              label: Text(_s.t('В календарь', 'Add to calendar')),
             ),
           ],
         ],
@@ -427,162 +670,171 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Widget _draftEditor(Email e) {
-    final editable = e.status == 'draft_ready' && !_working;
+    final editable = const {
+      'pending',
+      'draft_ready',
+      'draft_failed',
+    }.contains(e.status);
+    final s = Theme.of(context).colorScheme;
     return SectionCard(
       icon: Icons.edit_note,
-      title: 'Черновик ответа',
-      child: TextField(
-        controller: _draft,
-        enabled: editable,
-        maxLines: null,
-        minLines: 4,
-        style: Theme.of(context).textTheme.bodyLarge?.copyWith(height: 1.4),
-        decoration: InputDecoration(
-          helperText: editable ? 'Можно поправить перед отправкой' : null,
-        ),
-        // чтобы кнопки знали, что черновик правили
-        onChanged: (_) => setState(() {}),
+      title: _s.t('Черновик ответа', 'Reply Draft'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_draftEdited || _restoredLocalDraft)
+            Pill(
+              label: _s.t('Не сохранено', 'Unsaved'),
+              bg: statusColors(context, 'pending').$1,
+              fg: statusColors(context, 'pending').$2,
+            ),
+          if (editable && _draftEdited && _draft.text.trim().isNotEmpty) ...[
+            const SizedBox(width: 6),
+            TextButton(
+              onPressed: _working ? null : _saveDraftOnly,
+              child: Text(_s.save),
+            ),
+          ],
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _draft,
+            readOnly: !editable,
+            minLines: 4,
+            maxLines: 12,
+            decoration: InputDecoration(
+              hintText: _s.t(
+                'Введите или отредактируйте текст ответа…',
+                'Write or edit your reply…',
+              ),
+            ),
+          ),
+          if (_restoredLocalDraft) ...[
+            const SizedBox(height: 6),
+            Text(
+              _s.t(
+                'Восстановлена локальная правка. Нажмите «Сохранить» или «Отправить».',
+                'Local unsaved edits restored. Click Save or Send.',
+              ),
+              style: TextStyle(fontSize: 12, color: s.onSurfaceVariant),
+            ),
+          ],
+        ],
       ),
     );
   }
 
-  /// Нижняя панель: что можно сделать с письмом в его текущем статусе
-  Widget? _actions(Email e) {
+  Widget _actions(Email e) {
     final s = Theme.of(context).colorScheme;
-
-    Widget bar(List<Widget> children) => Material(
-      color: Theme.of(context).cardTheme.color,
+    Widget bar(List<Widget> buttons) => Container(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+      decoration: BoxDecoration(
+        color: s.surfaceContainer,
+        border: Border(top: BorderSide(color: s.outlineVariant)),
+      ),
       child: SafeArea(
         top: false,
-        child: Container(
-          decoration: BoxDecoration(
-            border: Border(
-              top: BorderSide(color: s.outlineVariant.withValues(alpha: 0.4)),
-            ),
-          ),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-          child: AbsorbPointer(
-            absorbing:
-                _working, // пока ждём ответ — кнопки не жмутся второй раз
-            child: AnimatedOpacity(
-              duration: const Duration(milliseconds: 150),
-              opacity: _working ? 0.5 : 1,
-              child: Row(children: children),
-            ),
-          ),
-        ),
+        child: Wrap(spacing: 8, runSpacing: 8, children: buttons),
       ),
     );
-
-    const gap = SizedBox(width: 10);
 
     if (e.busy) {
       return bar([
-        const SizedBox(
-          width: 20,
-          height: 20,
-          child: CircularProgressIndicator(strokeWidth: 2),
+        Row(
+          children: [
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 12),
+            Text(statusLabel(e.status, isEn: _s.isEn)),
+          ],
         ),
-        const SizedBox(width: 12),
-        Expanded(child: Text(statusLabel(e.status))),
       ]);
     }
 
-    return switch (e.status) {
-      'pending' when e.suspicious => bar([
-        // Главная кнопка — «Отклонить», чтобы не подтвердить мошенника по привычке
-        Expanded(
-          child: TextButton(
-            onPressed: () => _act('confirm'),
-            child: const Text('Всё равно ответить'),
+    switch (e.status) {
+      case 'pending':
+        if (e.suspicious) {
+          return bar([
+            FilledButton.icon(
+              onPressed: _working ? null : () => _act('reject'),
+              icon: const Icon(Icons.block, size: 18),
+              label: Text(_s.t('Отклонить', 'Reject')),
+            ),
+            OutlinedButton(
+              onPressed: _working
+                  ? null
+                  : () => setState(() => _showManualDraft = true),
+              child: Text(_s.t('Написать вручную', 'Write manually')),
+            ),
+          ]);
+        }
+        return bar([
+          FilledButton.icon(
+            onPressed: _working ? null : () => _act('confirm'),
+            icon: const Icon(Icons.auto_awesome, size: 18),
+            label: Text(_s.t('Подтвердить', 'Generate draft')),
           ),
-        ),
-        gap,
-        Expanded(
-          child: FilledButton.icon(
-            icon: const Icon(Icons.close),
-            label: const Text('Отклонить'),
-            onPressed: () => _act('reject'),
+          OutlinedButton(
+            onPressed: _working
+                ? null
+                : () => setState(() => _showManualDraft = true),
+            child: Text(_s.t('Написать вручную', 'Write manually')),
           ),
-        ),
-      ]),
-      'pending' => bar([
-        Expanded(
-          child: OutlinedButton.icon(
-            icon: const Icon(Icons.close),
-            label: const Text('Отклонить'),
-            onPressed: () => _act('reject'),
+          TextButton(
+            onPressed: _working ? null : () => _act('reject'),
+            child: Text(_s.t('Отклонить', 'Reject')),
           ),
-        ),
-        gap,
-        Expanded(
-          child: FilledButton.icon(
-            icon: const Icon(Icons.edit_note),
-            label: const Text('Подтвердить'),
-            onPressed: () => _act('confirm'),
+        ]);
+      case 'draft_ready':
+        return bar([
+          FilledButton.icon(
+            onPressed: _working ? null : _send,
+            icon: const Icon(Icons.send, size: 18),
+            label: Text(_s.t('Отправить', 'Send')),
           ),
-        ),
-      ]),
-      'draft_ready' => bar([
-        _moreMenu(),
-        Expanded(
-          child: OutlinedButton(
-            onPressed: _redraft,
-            child: const Text('Переписать'),
+          OutlinedButton.icon(
+            onPressed: _working ? null : _redraft,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: Text(_s.t('Переписать', 'Redraft')),
           ),
-        ),
-        gap,
-        Expanded(
-          child: FilledButton.icon(
-            icon: const Icon(Icons.send),
-            label: const Text('Отправить'),
-            onPressed: _draft.text.trim().isEmpty ? null : _send,
+          TextButton(
+            onPressed: _working ? null : () => _act('skip'),
+            child: Text(_s.t('Без ответа', 'Skip')),
           ),
-        ),
-      ]),
-      'draft_failed' => bar([
-        Expanded(
-          child: OutlinedButton(
-            onPressed: () => _act('skip'),
-            child: const Text('Не отвечать'),
+        ]);
+      case 'draft_failed':
+        return bar([
+          FilledButton.icon(
+            onPressed: _working ? null : _redraft,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: Text(_s.t('Повторить черновик', 'Retry draft')),
           ),
-        ),
-        gap,
-        Expanded(
-          child: FilledButton.icon(
-            icon: const Icon(Icons.refresh),
-            label: const Text('Повторить'),
-            onPressed: () => _act('redraft'),
+          OutlinedButton(
+            onPressed: _working
+                ? null
+                : () => setState(() => _showManualDraft = true),
+            child: Text(_s.t('Написать вручную', 'Write manually')),
           ),
-        ),
-      ]),
-      // Защита от бомбера могла ошибиться — возвращаем письмо в «ждут решения»
-      'spam' => bar([
-        Expanded(
-          child: OutlinedButton.icon(
-            icon: const Icon(Icons.restore),
-            label: const Text('Не спам'),
-            onPressed: () => _act('not_spam'),
+          TextButton(
+            onPressed: _working ? null : () => _act('skip'),
+            child: Text(_s.t('Без ответа', 'Skip')),
           ),
-        ),
-      ]),
-      _ => null, // письмо закрыто — делать нечего
-    };
+        ]);
+      case 'spam':
+        return bar([
+          FilledButton.tonal(
+            onPressed: _working ? null : () => _act('not_spam'),
+            child: Text(_s.t('Не спам', 'Not spam')),
+          ),
+        ]);
+      default:
+        return const SizedBox.shrink();
+    }
   }
-
-  Widget _moreMenu() => PopupMenuButton<String>(
-    tooltip: 'Ещё',
-    icon: const Icon(Icons.more_vert),
-    onSelected: _act,
-    itemBuilder: (_) => const [
-      PopupMenuItem(
-        value: 'skip',
-        child: ListTile(
-          leading: Icon(Icons.do_not_disturb_on_outlined),
-          title: Text('Не отвечать'),
-          contentPadding: EdgeInsets.zero,
-        ),
-      ),
-    ],
-  );
 }
