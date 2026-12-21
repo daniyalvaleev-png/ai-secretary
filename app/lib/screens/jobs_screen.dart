@@ -37,6 +37,7 @@ class _JobsScreenState extends State<JobsScreen> {
   bool _showDeliveries = false;
   String? _error;
   Timer? _autoRefresh;
+  Timer? _refreshTimer;
   StreamSubscription<AppEvent>? _liveSub;
 
   @override
@@ -44,12 +45,18 @@ class _JobsScreenState extends State<JobsScreen> {
     super.initState();
     _load();
     _autoRefresh = Timer.periodic(const Duration(seconds: 10), (_) => _load());
-    _liveSub = widget.live?.stream.listen((_) => _load());
+    _liveSub = widget.live?.stream.listen((_) {
+      _refreshTimer ??= Timer(const Duration(milliseconds: 300), () {
+        _refreshTimer = null;
+        _load();
+      });
+    });
   }
 
   @override
   void dispose() {
     _autoRefresh?.cancel();
+    _refreshTimer?.cancel();
     _liveSub?.cancel();
     super.dispose();
   }
@@ -84,16 +91,18 @@ class _JobsScreenState extends State<JobsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            _s.t('Отмена задачи #${j.id} запрошена', 'Cancellation requested for job #${j.id}'),
+            _s.t(
+              'Отмена задачи #${j.id} запрошена',
+              'Cancellation requested for job #${j.id}',
+            ),
           ),
         ),
       );
       _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 
@@ -122,8 +131,11 @@ class _JobsScreenState extends State<JobsScreen> {
                         fg: statusColors(context, job.status).$2,
                       ),
                       Pill(
-                        label: '${_s.t("Попытки", "Attempts")}: ${job.attempts}/${job.maxAttempts}',
-                        bg: Theme.of(context).colorScheme.surfaceContainerHighest,
+                        label:
+                            '${_s.t("Попытки", "Attempts")}: ${job.attempts}/${job.maxAttempts}',
+                        bg: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
                         fg: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ],
@@ -144,9 +156,8 @@ class _JobsScreenState extends State<JobsScreen> {
                   const SizedBox(height: 14),
                   Text(
                     _s.t('История выполнения', 'Attempt history'),
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 8),
                   if (attempts.isEmpty)
@@ -161,10 +172,14 @@ class _JobsScreenState extends State<JobsScreen> {
                         child: Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.surfaceContainerLow,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerLow,
                             borderRadius: BorderRadius.circular(8),
                             border: Border.all(
-                              color: Theme.of(context).colorScheme.outlineVariant,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .outlineVariant,
                             ),
                           ),
                           child: Column(
@@ -230,9 +245,8 @@ class _JobsScreenState extends State<JobsScreen> {
       );
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 
@@ -285,11 +299,31 @@ class _JobsScreenState extends State<JobsScreen> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      _statTile(_s.t('Активные', 'Running'), snap.count('running'), 'running'),
-                      _statTile(_s.t('Ожидают', 'Pending'), snap.count('pending'), 'pending'),
-                      _statTile(_s.t('Повторы', 'Retrying'), snap.count('retrying'), 'retrying'),
-                      _statTile(_s.t('Завершены', 'Done'), snap.count('completed'), 'completed'),
-                      _statTile(_s.t('Ошибки', 'Failed'), snap.count('failed'), 'failed'),
+                      _statTile(
+                        _s.t('Активные', 'Running'),
+                        snap.count('running'),
+                        'running',
+                      ),
+                      _statTile(
+                        _s.t('Ожидают', 'Pending'),
+                        snap.count('pending'),
+                        'pending',
+                      ),
+                      _statTile(
+                        _s.t('Повторы', 'Retrying'),
+                        snap.count('retrying'),
+                        'retrying',
+                      ),
+                      _statTile(
+                        _s.t('Завершены', 'Done'),
+                        snap.count('completed'),
+                        'completed',
+                      ),
+                      _statTile(
+                        _s.t('Ошибки', 'Failed'),
+                        snap.count('failed'),
+                        'failed',
+                      ),
                       _statTile('DLQ', snap.count('dead'), 'dead'),
                     ],
                   ),
@@ -388,7 +422,10 @@ class _JobsScreenState extends State<JobsScreen> {
                     if (snap.jobs.isEmpty)
                       EmptyState(
                         icon: Icons.check_circle_outline,
-                        title: _s.t('Задач в этой категории нет', 'No jobs in this filter'),
+                        title: _s.t(
+                          'Задач в этой категории нет',
+                          'No jobs in this filter',
+                        ),
                       )
                     else
                       for (final j in snap.jobs) ...[
@@ -461,7 +498,10 @@ class _JobsScreenState extends State<JobsScreen> {
                                   ),
                                   if (j.canCancel)
                                     IconButton(
-                                      tooltip: _s.t('Отменить задачу', 'Cancel'),
+                                      tooltip: _s.t(
+                                        'Отменить задачу',
+                                        'Cancel',
+                                      ),
                                       icon: const Icon(
                                         Icons.cancel_outlined,
                                         size: 20,
@@ -523,9 +563,7 @@ class _JobsScreenState extends State<JobsScreen> {
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surfaceContainer,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-        ),
+        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

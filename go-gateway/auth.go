@@ -48,8 +48,9 @@ var authSchema = []string{
 }
 
 type User struct {
-	ID    int64  `json:"-"`
-	Login string `json:"login"`
+	authVersion int64
+	ID          int64  `json:"-"`
+	Login       string `json:"login"`
 }
 
 var ErrUserExists = errors.New("такой пользователь уже есть")
@@ -58,6 +59,9 @@ func validateCredentials(login, password string) (string, error) {
 	login = strings.ToLower(strings.TrimSpace(login))
 	if !loginRe.MatchString(login) {
 		return "", fmt.Errorf("логин: 3–32 символа, латиница, цифры и _ . -")
+	}
+	if len(password) > 72 {
+		return "", errors.New("password exceeds 72 bytes")
 	}
 	if len([]rune(password)) < minPasswordLn {
 		return "", fmt.Errorf("пароль короче %d символов", minPasswordLn)
@@ -266,7 +270,7 @@ func checkPassword(login, password string) (User, bool) {
 
 	var u User
 	var hash string
-	err := db.QueryRow(`SELECT id, login, password_hash FROM users WHERE login = ?`, login).Scan(&u.ID, &u.Login, &hash)
+	err := db.QueryRow(`SELECT id, login, password_hash, auth_version FROM users WHERE login = ?`, login).Scan(&u.ID, &u.Login, &hash, &u.authVersion)
 	if err != nil {
 		dummyHashOnce.Do(func() { dummyHash, _ = bcrypt.GenerateFromPassword([]byte("dummy-password"), bcryptCost) })
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
@@ -289,6 +293,14 @@ func newSession(userID int64) (token string, expires time.Time, err error) {
 }
 
 func newSessionWithDevice(userID int64, deviceLabel string) (token string, expires time.Time, err error) {
+	return issueSession(db, userID, deviceLabel, 0)
+}
+
+type sessionWriter interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func issueSession(writer sessionWriter, userID int64, deviceLabel string, version int64) (token string, expires time.Time, err error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, err
@@ -296,9 +308,9 @@ func newSessionWithDevice(userID int64, deviceLabel string) (token string, expir
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	expires = time.Now().Add(sessionTTL)
 
-	res, err := db.Exec(`INSERT INTO sessions (token_hash, user_id, auth_version, device_label, created_at, expires_at)
-		SELECT ?, id, auth_version, ?, ?, ? FROM users WHERE id = ?`,
-		hashToken(token), deviceLabel, time.Now().Unix(), expires.Unix(), userID)
+	res, err := writer.Exec(`INSERT INTO sessions (rowid,token_hash, user_id, auth_version, device_label, created_at, expires_at)
+		SELECT 1+(random() & 4503599627370495), ?, id, auth_version, ?, ?, ? FROM users WHERE id = ? AND (?=0 OR auth_version=?)`,
+		hashToken(token), deviceLabel, time.Now().Unix(), expires.Unix(), userID, version, version)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -500,7 +512,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	if !ok || (ownerLogin != "" && u.Login != ownerLogin) {
 		a.perLogin.fail(loginKey)
 		a.perIP.fail(ipKey)
-		log.Printf("🔒 Неудачный вход: %q с %s", req.Login, clientIP(r))
+		log.Printf("Login failed from %s", clientIP(r))
 		// Одинаковый ответ для «нет логина» и «не тот пароль» — не подсказываем, что угадано
 		writeError(w, http.StatusUnauthorized, "неверный логин или пароль")
 		return
@@ -508,7 +520,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 
 	a.perLogin.reset(loginKey)
 	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
-	token, expires, err := newSessionWithDevice(u.ID, device)
+	token, expires, err := issueSession(db, u.ID, device, u.authVersion)
 	if err != nil {
 		log.Printf("⚠️ Создание сессии: %v", err)
 		writeError(w, http.StatusInternalServerError, "ошибка базы")

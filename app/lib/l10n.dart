@@ -31,7 +31,6 @@ class S {
   String get add => t('Добавить', 'Add');
   String get edit => t('Изменить', 'Edit');
   String get logout => t('Выйти', 'Sign out');
-  String get loginAction => t('Войти', 'Sign in');
 
   // App
   String get appTitle => t('ИИ-секретарь', 'AI Secretary');

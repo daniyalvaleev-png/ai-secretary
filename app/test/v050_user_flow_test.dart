@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -30,7 +31,11 @@ class FullV050Gateway {
       'quiet_hours_start': '22:00',
       'quiet_hours_end': '08:00',
     },
-    'ai': <String, dynamic>{'auto_analyze': true, 'reply_tone': 'neutral', 'signature': ''},
+    'ai': <String, dynamic>{
+      'auto_analyze': true,
+      'reply_tone': 'neutral',
+      'signature': '',
+    },
     'automation': <String, dynamic>{
       'auto_sync_enabled': true,
       'extract_meetings': true,
@@ -216,7 +221,13 @@ class FullV050Gateway {
     if (p == '/api/events/deliveries') {
       return _json({
         'deliveries': [
-          {'event_id': 1, 'status': 'delivered', 'attempts': 1, 'last_attempt_at': 1, 'acked_at': 1},
+          {
+            'event_id': 1,
+            'status': 'delivered',
+            'attempts': 1,
+            'last_attempt_at': 1,
+            'acked_at': 1,
+          },
         ],
       });
     }
@@ -264,7 +275,9 @@ class FullV050Gateway {
         'version': '0.5.0',
         'schema_version': 9,
         'accounts_active': accounts.where((a) => a['archived'] != true).length,
-        'accounts_archived': accounts.where((a) => a['archived'] == true).length,
+        'accounts_archived': accounts
+            .where((a) => a['archived'] == true)
+            .length,
         'messages_count': emails.length,
         'outbox_events': 4,
         'active_jobs': 1,
@@ -282,7 +295,13 @@ class FullV050Gateway {
         'accounts': accounts,
       });
     }
-    if (p == '/api/accounts' && m == 'GET') return _json(accounts);
+    if (p == '/api/accounts' && m == 'GET') {
+      return _json(
+        req.url.queryParameters['include_archived'] == '1'
+            ? accounts
+            : accounts.where((a) => a['archived'] != true).toList(),
+      );
+    }
     if (p == '/api/accounts' && m == 'POST') {
       final b = jsonDecode(req.body) as Map<String, dynamic>;
       final created = {
@@ -349,6 +368,11 @@ class FullV050Gateway {
         return _json(acc);
       }
     }
+    if (p == '/api/emails' && req.url.queryParameters['q'] == 'older') {
+      return _json([
+        {...emails[101]!, 'subject': 'older', 'uid': 900},
+      ]);
+    }
     if (p == '/api/emails') return _json(emails.values.toList());
     final emailMatch = RegExp(r'^/api/emails/(\d+)(?:/(\w+))?$').firstMatch(p);
     if (emailMatch != null) {
@@ -357,6 +381,9 @@ class FullV050Gateway {
       final e = emails[uid]!;
       if (act == 'reconcile') {
         final b = jsonDecode(req.body) as Map<String, dynamic>;
+        if (b['expected_revision'] != e['revision']) {
+          return _json({'error': 'stale'}, 409);
+        }
         e['status'] = b['resolution'];
         e['revision'] = (e['revision'] as int) + 1;
       }
@@ -458,6 +485,77 @@ class FullV050Gateway {
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  test(
+    'reject cleartext remote endpoints before credentials leave the client',
+    () async {
+      var hits = 0;
+      final api = ApiClient(
+        httpClient: MockClient((r) async {
+          hits++;
+          return http.Response('{}', 401);
+        }),
+      );
+      for (final url in [
+        'http://mail.invalid',
+        'http://192.168.1.1',
+        'https://user@host.invalid',
+        'http://127.0.0.1.invalid',
+      ]) {
+        api.baseUrl = url;
+        await expectLater(
+          api.login('alice', 'fixture'),
+          throwsA(isA<ApiException>()),
+        );
+      }
+      expect(hits, 0);
+    },
+  );
+
+  test('draft account purge does not affect other owners or servers', () async {
+    for (final (host, user, id, account) in [
+      ('a', 'alice', 1, 11),
+      ('b', 'alice', 1, 11),
+      ('a', 'bob', 1, 11),
+      ('a', 'alice', 2, 12),
+    ]) {
+      await DraftStore.save(host, user, id, 'edit', accountId: account);
+    }
+    expect(await DraftStore.load('a', 'alice', 1, accountId: 12), isNull);
+    await DraftStore.clearAccount('a', 'alice', 11);
+    expect(await DraftStore.load('a', 'alice', 1), isNull);
+    expect(await DraftStore.load('a', 'alice', 2), 'edit');
+    expect(await DraftStore.load('b', 'alice', 1), 'edit');
+    expect(await DraftStore.load('a', 'bob', 1), 'edit');
+  });
+
+  test('late 401 cannot invalidate replacement session', () async {
+    final reply = Completer<http.Response>();
+    final api = ApiClient(httpClient: MockClient((_) => reply.future))
+      ..token = 'old';
+    final call = api.me();
+    api.token = 'new';
+    reply.complete(http.Response('{}', 401));
+    await expectLater(call, throwsA(isA<ApiException>()));
+    expect(api.token, 'new');
+  });
+
+  testWidgets('search goes to Core for mail outside initial page', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+    final gw = FullV050Gateway();
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'older');
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    expect(find.text('older'), findsAtLeastNWidgets(2));
+  });
+
   Future<void> scrollAndTap(
     WidgetTester tester,
     Finder target, {
@@ -469,11 +567,7 @@ void main() {
           matching: find.byType(Scrollable),
         )
         .first;
-    await tester.scrollUntilVisible(
-      target,
-      delta,
-      scrollable: verticalList,
-    );
+    await tester.scrollUntilVisible(target, delta, scrollable: verticalList);
     await tester.pumpAndSettle();
     await tester.tap(target);
     await tester.pumpAndSettle();
@@ -483,12 +577,15 @@ void main() {
     tester,
   ) async {
     final gw = FullV050Gateway(initialized: false)
+      ..settings.remove('updated_at')
       ..settings['onboarding_completed'] = false
       ..accounts.clear()
       ..emails.clear();
 
     await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
     );
     await tester.pumpAndSettle();
 
@@ -534,85 +631,109 @@ void main() {
     expect(find.text('Входящие'), findsOneWidget);
   });
 
-  testWidgets('settings: live dark theme, English switch, session revoke & backup export', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
-    final gw = FullV050Gateway();
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'settings: live dark theme, English switch, session revoke & backup export',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+      final gw = FullV050Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byIcon(Icons.settings_outlined));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.settings_outlined));
+      await tester.pumpAndSettle();
 
-    expect(find.text('Профиль пользователя'), findsOneWidget);
-    expect(find.text('Внешний вид'), findsOneWidget);
+      expect(find.text('Профиль пользователя'), findsOneWidget);
+      expect(find.text('Внешний вид'), findsOneWidget);
 
-    // Switch Theme to Dark -> MaterialApp updates live.
-    await tester.tap(find.text('Тёмная'));
-    await tester.pumpAndSettle();
-    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
-    expect(app.themeMode, ThemeMode.dark);
+      // Switch Theme to Dark -> MaterialApp updates live.
+      await tester.tap(find.text('Тёмная'));
+      await tester.pumpAndSettle();
+      final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+      expect(app.themeMode, ThemeMode.dark);
 
-    // Switch Language to English -> UI updates live.
-    await tester.tap(find.text('English (en)'));
-    await tester.pumpAndSettle();
-    expect(find.text('User Profile'), findsOneWidget);
-    expect(find.text('Language & Region'), findsOneWidget);
+      // Switch Language to English -> UI updates live.
+      await tester.tap(find.text('English (en)'));
+      await tester.pumpAndSettle();
+      expect(find.text('User Profile'), findsOneWidget);
+      expect(find.text('Language & Region'), findsOneWidget);
 
-    // Scroll main vertical ListView to Sessions & Devices -> revoke secondary Android Phone session.
-    final verticalList = find
-        .descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-    await tester.scrollUntilVisible(
-      find.text('Android Phone'),
-      300,
-      scrollable: verticalList,
-    );
-    await tester.pumpAndSettle();
-    final revokeButtons = find.text('Revoke');
-    await tester.tap(revokeButtons.last);
-    await tester.pumpAndSettle();
-    expect(gw.revokedSessions, contains(2));
-  });
+      // Scroll main vertical ListView to Sessions & Devices -> revoke secondary Android Phone session.
+      final verticalList = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('Android Phone'),
+        300,
+        scrollable: verticalList,
+      );
+      await tester.pumpAndSettle();
+      final revokeButtons = find.text('Revoke');
+      await tester.tap(revokeButtons.last);
+      await tester.pumpAndSettle();
+      expect(gw.revokedSessions, contains(2));
+      await tester.ensureVisible(find.text('Revoke'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Revoke'));
+      await tester.pumpAndSettle();
+      expect(gw.revokedSessions, isNot(contains(1)));
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      final export = find.text('Export settings & metadata (no secrets)');
+      await tester.scrollUntilVisible(export, 200, scrollable: verticalList);
+      await tester.pumpAndSettle();
+      await tester.tap(export);
+      await tester.pumpAndSettle();
+      expect(find.text('Configuration Export (No Secrets)'), findsOneWidget);
+      final config = jsonDecode(
+        tester.widget<SelectableText>(find.byType(SelectableText).last).data!,
+      );
+      expect(config['secrets_included'], false);
+      expect(config['owner'], 'alice');
+    },
+  );
 
-  testWidgets('multi-account manager: add, test, archive, and permanently delete', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
-    final gw = FullV050Gateway();
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'multi-account manager: add, test, archive, and permanently delete',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+      final gw = FullV050Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byIcon(Icons.alternate_email));
-    await tester.pumpAndSettle();
-    expect(find.text('Рабочая почта'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.alternate_email));
+      await tester.pumpAndSettle();
+      expect(find.text('Рабочая почта'), findsOneWidget);
 
-    // Test connection
-    await tester.tap(find.text('Проверить'));
-    await tester.pumpAndSettle();
-    expect(find.text('Проверка подключения: ОК'), findsOneWidget);
+      // Test connection
+      await tester.tap(find.text('Проверить'));
+      await tester.pumpAndSettle();
+      expect(find.text('Проверка подключения: ОК'), findsOneWidget);
 
-    // Archive -> then permanently delete
-    await tester.tap(find.text('Архивировать'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'Архивировать'));
-    await tester.pumpAndSettle();
-    expect(find.text('Удалить навсегда'), findsOneWidget);
+      // Archive -> then permanently delete
+      await tester.tap(find.text('Архивировать'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Архивировать'));
+      await tester.pumpAndSettle();
+      expect(find.text('Удалить навсегда'), findsOneWidget);
 
-    await tester.tap(find.text('Удалить навсегда'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'Удалить'));
-    await tester.pumpAndSettle();
-    expect(gw.accounts, isEmpty);
-  });
+      await tester.tap(find.text('Удалить навсегда'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Удалить'));
+      await tester.pumpAndSettle();
+      expect(gw.accounts, isEmpty);
+    },
+  );
 
   testWidgets('calendar CRUD: create event, check conflicts, and delete', (
     tester,
@@ -620,7 +741,9 @@ void main() {
     SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
     final gw = FullV050Gateway();
     await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
     );
     await tester.pumpAndSettle();
 
@@ -648,87 +771,96 @@ void main() {
     expect(gw.calendarEvents, isEmpty);
   });
 
-  testWidgets('durable jobs monitor: inspect DLQ error explanation, cancel job, and outbox deliveries', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
-    final gw = FullV050Gateway();
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'durable jobs monitor: inspect DLQ error explanation, cancel job, and outbox deliveries',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+      final gw = FullV050Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byIcon(Icons.work_history_outlined));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.work_history_outlined));
+      await tester.pumpAndSettle();
 
-    expect(find.text('Активные воркеры'), findsOneWidget);
-    expect(find.textContaining('#51'), findsOneWidget);
+      expect(find.text('Активные воркеры'), findsOneWidget);
+      expect(find.textContaining('#51'), findsOneWidget);
 
-    // Tap DLQ job #51 -> see human-readable send_unknown explanation + attempt history.
-    await tester.tap(find.textContaining('#51'));
-    await tester.pumpAndSettle();
-    expect(find.text('История выполнения'), findsOneWidget);
-    expect(find.textContaining('Отправленные'), findsAtLeastNWidgets(1));
-    await tester.tap(find.text('Закрыть'));
-    await tester.pumpAndSettle();
+      // Tap DLQ job #51 -> see human-readable send_unknown explanation + attempt history.
+      await tester.tap(find.textContaining('#51'));
+      await tester.pumpAndSettle();
+      expect(find.text('История выполнения'), findsOneWidget);
+      expect(find.textContaining('Отправленные'), findsAtLeastNWidgets(1));
+      await tester.tap(find.text('Закрыть'));
+      await tester.pumpAndSettle();
 
-    // Cancel running job #50.
-    await tester.tap(find.byIcon(Icons.cancel_outlined));
-    await tester.pumpAndSettle();
-    expect(gw.cancelledJobs, contains(50));
+      // Cancel running job #50.
+      await tester.tap(find.byIcon(Icons.cancel_outlined));
+      await tester.pumpAndSettle();
+      expect(gw.cancelledJobs, contains(50));
 
-    // Switch to Outbox Deliveries view.
-    await tester.tap(find.textContaining('Доставки Outbox'));
-    await tester.pumpAndSettle();
-    expect(find.text('Событие Outbox #1'), findsOneWidget);
-  });
+      // Switch to Outbox Deliveries view.
+      await tester.tap(find.textContaining('Доставки Outbox'));
+      await tester.pumpAndSettle();
+      expect(find.text('Событие Outbox #1'), findsOneWidget);
+    },
+  );
 
-  testWidgets('local draft autosave persists across screen close + send_unknown reconcile', (
-    tester,
-  ) async {
-    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
-    final gw = FullV050Gateway();
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw')),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'local draft autosave persists across screen close + send_unknown reconcile',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+      final gw = FullV050Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    // Open email 101, edit draft, wait for autosave debounce, navigate back, reopen -> local edit restored!
-    await tester.tap(find.text('Договор на Q1'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Здравствуйте! Посмотрю детали и отвечу.'),
-      'Мой несохранённый черновик',
-    );
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(
-      await DraftStore.load('http://gw', 'alice', 101),
-      'Мой несохранённый черновик',
-    );
-    await tester.tap(find.byType(BackButton));
-    await tester.pumpAndSettle();
+      // Open email 101, edit draft, check immediately, navigate back, reopen -> local edit restored!
+      await tester.tap(find.text('Договор на Q1'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(
+          TextField,
+          'Здравствуйте! Посмотрю детали и отвечу.',
+        ),
+        'Мой несохранённый черновик',
+      );
+      await tester.pump();
+      expect(
+        await DraftStore.load('https://gw', 'alice', 101),
+        'Мой несохранённый черновик',
+      );
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Договор на Q1'));
-    await tester.pumpAndSettle();
-    expect(
-      find.widgetWithText(TextField, 'Мой несохранённый черновик'),
-      findsOneWidget,
-    );
-    await tester.tap(find.byType(BackButton));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Договор на Q1'));
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(TextField, 'Мой несохранённый черновик'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
 
-    // Reconcile send_unknown email 102 from "Отправленные" category.
-    await tester.ensureVisible(find.text('Отправленные'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Отправленные'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Подтверждение оплаты'));
-    await tester.pumpAndSettle();
-    expect(find.text('Исход отправки не подтверждён'), findsOneWidget);
-    await tester.tap(find.text('Письмо ушло (Отправлено)'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Подтвердить'));
-    await tester.pumpAndSettle();
-    expect(gw.emails[102]!['status'], 'sent');
-  });
+      // Reconcile send_unknown email 102 from "Отправленные" category.
+      await tester.ensureVisible(find.text('Отправленные'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Отправленные'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Подтверждение оплаты'));
+      await tester.pumpAndSettle();
+      expect(find.text('Исход отправки не подтверждён'), findsOneWidget);
+      await tester.tap(find.text('Письмо ушло (Отправлено)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Подтвердить'));
+      await tester.pumpAndSettle();
+      expect(gw.emails[102]!['status'], 'sent');
+    },
+  );
 }

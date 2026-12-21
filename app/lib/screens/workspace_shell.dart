@@ -51,13 +51,19 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   bool _showOnboarding = false;
 
   late final LiveUpdates _live = LiveUpdates(widget.api, login: widget.login);
+  Timer? _refreshTimer;
   StreamSubscription<AppEvent>? _liveSub;
   final _notifications = SystemNotifications.instance;
 
   @override
   void initState() {
     super.initState();
-    _liveSub = _live.stream.listen((_) => _refreshBadges());
+    _liveSub = _live.stream.listen((_) {
+      _refreshTimer ??= Timer(const Duration(milliseconds: 300), () {
+        _refreshTimer = null;
+        _refreshBadges();
+      });
+    });
     _live.start();
     _bootstrap();
     _notifications.init();
@@ -65,30 +71,27 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   @override
   void dispose() {
+    _refreshTimer?.cancel();
     _liveSub?.cancel();
     _live.dispose();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
-    await Future.wait([_loadAccounts(), _refreshBadges()]);
-    // Show full-screen onboarding ONLY for brand-new accounts on a real server
-    // that explicitly reported onboarding_completed=false AND have zero mail accounts AND zero emails.
-    if (mounted &&
-        !widget.settings.onboardingCompleted &&
-        _accounts.isEmpty &&
-        _waitingCount == 0 &&
-        widget.settings.updatedAt.isNotEmpty) {
-      setState(() => _showOnboarding = true);
-    }
-  }
-
-  Future<void> _loadAccounts() async {
+    _refreshBadges();
     try {
       final list = await widget.api.accounts();
-      if (mounted) setState(() => _accounts = list);
-    } catch (_) {
-      // Optional in minimal fake test gateways.
+      if (!mounted) return;
+      setState(() {
+        _accounts = list;
+        if (!widget.settings.onboardingCompleted &&
+            list.isEmpty &&
+            _waitingCount == 0) {
+          _showOnboarding = true;
+        }
+      });
+    } on ApiException {
+      // AccountsScreen exposes the retry action. Do not infer a new workspace.
     }
   }
 
@@ -102,7 +105,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         });
       }
     } catch (_) {
-      // Optional in fake gateways without /api/jobs.
+      // Keep last known counters. JobsScreen displays the API failure.
     }
   }
 
@@ -139,7 +142,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(
-          s.t('Выход не подтверждён сервером', 'Logout not confirmed by server'),
+          s.t(
+            'Выход не подтверждён сервером',
+            'Logout not confirmed by server',
+          ),
         ),
         content: Text(
           s.t(
@@ -183,7 +189,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         onSettingsUpdated: widget.onSettingsChanged,
         onCompleted: () {
           setState(() => _showOnboarding = false);
-          _loadAccounts();
+          _bootstrap();
           _refreshBadges();
         },
       );
@@ -209,12 +215,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         onOpenAccounts: () => setState(() => _tab = 2),
         onOpenSettings: () => setState(() => _tab = 4),
       ),
-      CalendarScreen(
-        api: widget.api,
-        settings: widget.settings,
-        live: _live,
-      ),
+      CalendarScreen(api: widget.api, settings: widget.settings, live: _live),
       AccountsScreen(
+        login: widget.login,
         api: widget.api,
         settings: widget.settings,
         onAccountsChanged: (list) {
@@ -226,7 +229,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         settings: widget.settings,
         live: _live,
         onCountsChanged: (active, dead) {
-          if (mounted && (_activeJobsCount != active || _deadJobsCount != dead)) {
+          if (mounted &&
+              (_activeJobsCount != active || _deadJobsCount != dead)) {
             setState(() {
               _activeJobsCount = active;
               _deadJobsCount = dead;
@@ -249,9 +253,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             await widget.onForceLocalLogout();
           } on ApiException catch (e) {
             if (!context.mounted) return;
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text(e.message)));
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(e.message)));
           }
         },
         onTokenUpdated: widget.onTokenUpdated,
@@ -318,7 +321,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                         onDestinationSelected: (i) => setState(() => _tab = i),
                         destinations: [
                           NavigationRailDestination(
-                            icon: badgeIcon(Icons.inbox_outlined, _waitingCount),
+                            icon: badgeIcon(
+                              Icons.inbox_outlined,
+                              _waitingCount,
+                            ),
                             selectedIcon: badgeIcon(Icons.inbox, _waitingCount),
                             label: Text(s.navInbox),
                           ),

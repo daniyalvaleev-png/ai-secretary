@@ -130,7 +130,7 @@ func run() error {
 	}
 	defer db.Close()
 	// Binding an existing data directory must be an explicit operator decision.
-	if !confirmedOwner(ctx) {
+	if !confirmedOwner(ctx) && !canSetup(ctx) {
 		return errors.New("OWNER_LOGIN does not match an existing user; service will not assign existing data")
 	}
 	if os.Getenv("MULTI_USER_ENABLED") == "1" {

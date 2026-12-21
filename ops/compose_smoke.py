@@ -13,7 +13,7 @@ from manage import ROOT, settings
 from smoke import FIXTURE_SQL, LOGIN, UID, request
 
 
-def smoke(project_prefix, with_ollama):
+def smoke(project_prefix, with_ollama, web_dir=None):
     project = project_prefix + "-" + secrets.token_hex(4)
     process_env = {key: value for key, value in os.environ.items()
                    if key.upper() not in settings(ROOT / ".env.example")
@@ -21,7 +21,7 @@ def smoke(project_prefix, with_ollama):
     with tempfile.TemporaryDirectory(prefix="secretary-compose-") as temp:
         directory = Path(temp)
         config = directory / "compose.env"
-        web = ROOT / ".local/web"
+        web = web_dir or ROOT / ".local/web"
         if not (web / "index.html").is_file():
             raise FileNotFoundError("Build .local/web with the management CLI")
         config.write_text(
@@ -131,5 +131,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--prefix", default="aisec-smoke")
     cli.add_argument("--with-ollama", action="store_true")
+    cli.add_argument("--web-dir", type=Path)
     args = cli.parse_args()
-    smoke(args.prefix, args.with_ollama)
+    smoke(args.prefix, args.with_ollama, args.web_dir.resolve() if args.web_dir else None)

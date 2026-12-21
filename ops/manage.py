@@ -113,6 +113,10 @@ def supervise(args):
     lock = args.instance / "supervisor.pid"
     stopped = args.instance / "stop"
     env = instance_env(args, stopped)
+    # Only a new native instance may expose the local first-owner flow.
+    env.pop("LOCAL_OWNER_SETUP", None)
+    if fresh_instance(args):
+        env["LOCAL_OWNER_SETUP"] = "1"
     configs = {name: (args.instance / name, [str(path)]) for name, path in binaries(args.instance).items()}
     configs["agent"] = (
         ROOT / "agent", [str(venv_python()), str(ROOT / "ops" / "agent_runner.py")]
@@ -164,8 +168,14 @@ def supervise(args):
         lock.unlink()
 
 
+def fresh_instance(args):
+    return (settings(args.config).get("MULTI_USER_ENABLED") != "1"
+            and all(not any((args.instance / label).iterdir()) for label in MODULES))
+
+
 def start(args):
-    if not (args.instance / "core/secretary.db").is_file():
+    fresh = fresh_instance(args)
+    if not fresh and not (args.instance / "core/secretary.db").is_file():
         raise ValueError("Create the owner or restore a copy on this instance first")
     if not (args.web_dir / "index.html").is_file():
         build_web(args)
@@ -178,6 +188,9 @@ def start(args):
     for _ in range(30):
         if process.poll() is not None:
             raise RuntimeError("Supervisor failed to start. Consult supervisor.log")
+        if fresh and (args.instance / "supervisor.pid").exists() and reachable(args, "/api/setup/status"):
+            print("Open the local app to register the configured owner. Readiness requires registration.")
+            return
         if (args.instance / "supervisor.pid").exists() and reachable(args, "/readyz"):
             print("Core ready. Run status to inspect non-blocking integrations.")
             return

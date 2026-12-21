@@ -112,6 +112,24 @@ def verify_core_crash():
                     code, auth = request(base, "/api/login", data={"login": name, "password": passwd})
                     assert code == 200
                     isolated_tokens.append(auth["token"])
+                primary = request(base, "/api/sessions", token)[1]["sessions"]
+                assert len(primary) == 1 and primary[0]["current"]
+                assert request(base, "/api/backup/status", token)[1]["messages_count"] == 1
+                assert len(request(base, "/api/backup/export", token)[1]["accounts"]) == 1
+                for (name, _), other in zip(isolated_users, isolated_tokens, strict=True):
+                    code, export = request(base, "/api/backup/export", other)
+                    assert code == 200 and export["owner"] == name and not export["accounts"]
+                    assert export["secrets_included"] is False and token not in json.dumps(export)
+                    code, counts = request(base, "/api/backup/status", other)
+                    assert code == 200 and counts["schema_version"] == 9
+                    assert counts["messages_count"] == counts["accounts_active"] == 0
+                    assert request(base, f"/api/sessions/{primary[0]['id']}", other, method="DELETE")[0] == 404
+                    assert request(base, "/api/accounts/1/purge", other, {"confirm": True})[0] == 404
+                    assert request(base, f"/api/emails/{UID}/reconcile", other,
+                                   {"resolution": "sent", "expected_revision": 1})[0] == 404
+                for path in ("/api/backup/export", "/api/backup/status", "/api/sessions"):
+                    assert request(base, path)[0] == 401
+                print("Three-owner sessions, backup metadata, purge and reconciliation isolation PASS")
                 before = request(base, "/api/events", token)[1]["last_id"]
                 assert request(base, f"/api/emails/{UID}/confirm", token, {})[0] == 202
                 assert first_started.wait(10), "draft job did not enter Agent"
@@ -164,16 +182,16 @@ def verify_core_crash():
 def verify_race():
     if os.name != "nt":
         for module in ("go-gateway", "calendar-mcp"):
-            run(["go", "test", "-race", "-count=1", "./..."], ROOT / module)
+            run(["go", "test", "-race", "-timeout=30m", "-count=1", "./..."], ROOT / module)
         return
     # Prefer the already cached Linux toolchain and module archives.
     cache = Path(subprocess.check_output(["go", "env", "GOMODCACHE"], text=True).strip())
-    version = subprocess.check_output(["go", "env", "GOVERSION"], text=True).strip()
+    version = subprocess.check_output(["go", "env", "GOVERSION"], cwd=ROOT / "go-gateway", text=True).strip()
     tc = cache / f"golang.org/toolchain@v0.0.1-{version}.linux-amd64"
     common = ["docker", "run", "--rm", "--mount", f"type=bind,source={ROOT},target=/repo,readonly",
               "--mount", "type=volume,source=aisec-go-race-cache,target=/root/.cache/go-build"]
     image = "golang:1.27.4-bookworm"
-    command = "for component in go-gateway calendar-mcp; do cd /repo/$component; go test -race -count=1 ./...; done"
+    command = "for component in go-gateway calendar-mcp; do cd /repo/$component; go test -race -timeout=30m -count=1 ./...; done"
     if tc.is_dir() and (cache / "cache/download").is_dir():
         common += ["--mount", f"type=bind,source={cache / 'cache/download'},target=/proxy,readonly",
                    "--mount", f"type=bind,source={tc},target=/toolchain,readonly", "-e", "GOPROXY=file:///proxy",

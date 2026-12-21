@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"mime"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -120,7 +122,14 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
-	if _, ok := checkPassword(user.Login, req.CurrentPassword); !ok {
+	key := "login:" + user.Login
+	if a.perLogin.blocked(key) {
+		writeError(w, 429, "too many attempts")
+		return
+	}
+	verified, ok := checkPassword(user.Login, req.CurrentPassword)
+	if !ok || verified.ID != user.ID {
+		a.perLogin.fail(key)
 		writeError(w, http.StatusUnauthorized, "неверный текущий пароль")
 		return
 	}
@@ -139,11 +148,25 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?, auth_version=auth_version+1 WHERE id=?`, string(hash), user.ID); err != nil {
+	res, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?,auth_version=auth_version+1
+ WHERE id=? AND auth_version=? AND EXISTS (SELECT 1 FROM sessions
+ WHERE user_id=users.id AND token_hash=? AND expires_at>? AND auth_version=users.auth_version)`,
+		string(hash), user.ID, verified.authVersion, hashToken(bearerToken(r)), time.Now().Unix())
+	if err != nil {
 		writeActionError(w, err)
 		return
 	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		writeError(w, 401, "session expired")
+		return
+	}
 	if _, err = tx.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id=?`, user.ID); err != nil {
+		writeActionError(w, err)
+		return
+	}
+	device := sanitizeDeviceLabel(req.DeviceLabel, r.UserAgent())
+	token, expires, err := issueSession(tx, user.ID, device, verified.authVersion+1)
+	if err != nil {
 		writeActionError(w, err)
 		return
 	}
@@ -151,13 +174,8 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, err)
 		return
 	}
+	a.perLogin.reset(key)
 	activeSessions.revokeOwner(user.ID)
-	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
-	token, expires, err := newSessionWithDevice(user.ID, device)
-	if err != nil {
-		writeActionError(w, err)
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"token":      token,
 		"expires_at": expires.Format(time.RFC3339),
@@ -165,19 +183,40 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func setupEnabled() bool {
+	return os.Getenv("LOCAL_OWNER_SETUP") == "1" && os.Getenv("SECRETARY_CONTAINER") != "1" && ownerLogin != "" && os.Getenv("MULTI_USER_ENABLED") != "1"
+}
+
+const setupQuery = `SELECT NOT EXISTS(SELECT 1 FROM users) AND NOT EXISTS(SELECT 1 FROM emails) AND NOT EXISTS(SELECT 1 FROM processed_uids)`
+
+func canSetup(ctx context.Context) bool {
+	var empty bool
+	return setupEnabled() && db != nil && db.QueryRowContext(ctx, setupQuery).Scan(&empty) == nil && empty
+}
+
 func handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	var usersCount int
-	if db != nil {
-		_ = db.QueryRowContext(r.Context(), `SELECT count(*) FROM users`).Scan(&usersCount)
+	w.Header().Set("Cache-Control", "no-store")
+	var empty bool
+	if db == nil || db.QueryRowContext(r.Context(), setupQuery).Scan(&empty) != nil {
+		writeError(w, 503, "setup unavailable")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"initialized":        usersCount > 0,
-		"multi_user_enabled": os.Getenv("MULTI_USER_ENABLED") == "1",
-		"version":            appVersion,
-	})
+	writeJSON(w, 200, map[string]any{"initialized": !empty || !setupEnabled(), "multi_user_enabled": os.Getenv("MULTI_USER_ENABLED") == "1", "version": appVersion})
 }
 
 func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	host, _, _ := net.SplitHostPort(r.Host)
+	origin := r.Header.Get("Origin")
+	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if !setupEnabled() || !net.ParseIP(clientIP(r)).IsLoopback() || !(net.ParseIP(host).IsLoopback() || host == "localhost") || (origin != "" && origin != "http://"+r.Host) || media != "application/json" {
+		writeError(w, 403, "local setup only")
+		return
+	}
+	if !canSetup(r.Context()) {
+		writeError(w, 409, "setup unavailable")
+		return
+	}
 	var req struct {
 		Login       string `json:"login"`
 		Password    string `json:"password"`
@@ -205,7 +244,7 @@ func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
-	token, expires, err := newSessionWithDevice(u.ID, device)
+	token, expires, err := issueSession(db, u.ID, device, u.authVersion)
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -264,7 +303,7 @@ func (api *mailAPI) purgeAccount(w http.ResponseWriter, r *http.Request) {
 
 	var blockers int
 	if err = tx.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM messages WHERE owner_id=? AND account_id=? AND (status IN ('sending','send_unknown') OR calendar_status='adding'))
+		(SELECT count(*) FROM messages WHERE owner_id=? AND account_id=? AND (status IN ('sending','send_unknown') OR calendar_status IN ('adding','unknown') OR EXISTS (SELECT 1 FROM message_calendar_links l WHERE l.owner_id=messages.owner_id AND l.message_id=messages.id AND l.status IN ('adding','unknown'))))
 		+ (SELECT count(*) FROM durable_jobs WHERE owner_id=? AND account_id=? AND status IN ('pending','running','retrying'))`,
 		store.ownerID, id, store.ownerID, id).Scan(&blockers); err != nil {
 		writeActionError(w, err)
@@ -305,7 +344,8 @@ func (api *mailAPI) purgeAccount(w http.ResponseWriter, r *http.Request) {
 
 func (api *mailAPI) reconcileMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
 	var in struct {
-		Resolution string `json:"resolution"`
+		ExpectedRevision int64  `json:"expected_revision"`
+		Resolution       string `json:"resolution"`
 	}
 	if !decodeMailInput(w, r, &in) {
 		return
@@ -313,6 +353,10 @@ func (api *mailAPI) reconcileMessage(w http.ResponseWriter, r *http.Request, sto
 	target := strings.TrimSpace(in.Resolution)
 	if target != "sent" && target != "draft_ready" {
 		writeError(w, http.StatusBadRequest, "resolution должен быть sent или draft_ready")
+		return
+	}
+	if in.ExpectedRevision != message.Revision {
+		writeError(w, 409, "stale revision")
 		return
 	}
 	updated, err := store.update(r.Context(), message.ID, message.Revision, "status=?", []any{target}, "send_unknown")
@@ -327,15 +371,22 @@ func (api *mailAPI) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ownerID := currentUser(r).ID
 	var schemaVersion, accountsCount, archivedAccounts, messagesCount, outboxCount, activeJobs, deadJobs int64
-	_ = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schemaVersion)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM mail_accounts WHERE owner_id=? AND archived_at IS NULL`, ownerID).Scan(&accountsCount)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM mail_accounts WHERE owner_id=? AND archived_at IS NOT NULL`, ownerID).Scan(&archivedAccounts)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE owner_id=? AND deleted_at IS NULL`, ownerID).Scan(&messagesCount)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE owner_id=?`, ownerID).Scan(&outboxCount)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM durable_jobs WHERE owner_id=? AND status IN ('pending','running','retrying')`, ownerID).Scan(&activeJobs)
-	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM durable_jobs WHERE owner_id=? AND status='dead'`, ownerID).Scan(&deadJobs)
+	var journal string
+	err := db.QueryRowContext(ctx, `SELECT (SELECT user_version FROM pragma_user_version),
+ (SELECT journal_mode FROM pragma_journal_mode),
+ (SELECT count(*) FROM mail_accounts WHERE owner_id=?1 AND archived_at IS NULL),
+ (SELECT count(*) FROM mail_accounts WHERE owner_id=?1 AND archived_at IS NOT NULL),
+ (SELECT count(*) FROM messages WHERE owner_id=?1 AND deleted_at IS NULL),
+ (SELECT count(*) FROM outbox_events WHERE owner_id=?1),
+ (SELECT count(*) FROM durable_jobs WHERE owner_id=?1 AND status IN ('pending','running','retrying')),
+ (SELECT count(*) FROM durable_jobs WHERE owner_id=?1 AND status='dead')`, ownerID).Scan(&schemaVersion, &journal, &accountsCount, &archivedAccounts, &messagesCount, &outboxCount, &activeJobs, &deadJobs)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":           appVersion,
+		"journal_mode":      journal,
 		"schema_version":    schemaVersion,
 		"accounts_active":   accountsCount,
 		"accounts_archived": archivedAccounts,
@@ -407,11 +458,13 @@ func shouldNotifyImportant(ctx context.Context, tx *sql.Tx, owner int64, eventTy
 	var tz, notifRaw string
 	err := tx.QueryRowContext(ctx, `SELECT timezone, notifications_json FROM user_settings WHERE owner_id=?`, owner).Scan(&tz, &notifRaw)
 	if err != nil {
-		return rawImportant
+		return errors.Is(err, sql.ErrNoRows)
 	}
 	notif := defaultUserSettings().Notifications
 	if notifRaw != "" && notifRaw != "{}" {
-		_ = decodeJSONString(notifRaw, &notif)
+		if decodeJSONString(notifRaw, &notif) != nil {
+			return false
+		}
 	}
 	if !notif.Enabled {
 		return false
@@ -421,7 +474,9 @@ func shouldNotifyImportant(ctx context.Context, tx *sql.Tx, owner int64, eventTy
 	}
 	if notif.UrgentOnly && eventType == "message.received" {
 		var urgency string
-		if err := tx.QueryRowContext(ctx, `SELECT urgency FROM messages WHERE owner_id=? AND id=?`, owner, aggregateID).Scan(&urgency); err == nil {
+		if err := tx.QueryRowContext(ctx, `SELECT urgency FROM messages WHERE owner_id=? AND id=?`, owner, aggregateID).Scan(&urgency); err != nil {
+			return false
+		} else {
 			u := strings.ToLower(strings.TrimSpace(urgency))
 			if u != "высокая" && u != "high" {
 				return false

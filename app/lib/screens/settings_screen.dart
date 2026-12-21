@@ -67,6 +67,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   BackupStatus? _backup;
   Map<String, String> _systemStatus = const {};
   String? _error;
+  String? _loadError;
 
   @override
   void initState() {
@@ -78,13 +79,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.settings.version != widget.settings.version) {
-      _displayName.text = widget.settings.displayName;
-      _timezone.text = widget.settings.timezone;
-      _syncInterval.text = widget.settings.defaultSyncIntervalSeconds
-          .toString();
-      _signature.text = widget.settings.signature;
-      _quietStart.text = widget.settings.quietHoursStart;
-      _quietEnd.text = widget.settings.quietHoursEnd;
+      final prev = oldWidget.settings;
+      final next = widget.settings;
+      void sync(TextEditingController field, String before, String after) {
+        if (field.text == before) field.text = after;
+      }
+
+      sync(_displayName, prev.displayName, next.displayName);
+      sync(_timezone, prev.timezone, next.timezone);
+      sync(
+        _syncInterval,
+        prev.defaultSyncIntervalSeconds.toString(),
+        next.defaultSyncIntervalSeconds.toString(),
+      );
+      sync(_signature, prev.signature, next.signature);
+      sync(_quietStart, prev.quietHoursStart, next.quietHoursStart);
+      sync(_quietEnd, prev.quietHoursEnd, next.quietHoursEnd);
     }
   }
 
@@ -104,22 +114,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
   S get _s => S.fromLanguage(widget.settings.language);
 
   Future<void> _loadAux() async {
-    try {
-      final fresh = await widget.api.settings();
-      if (mounted) widget.onSettingsChanged(fresh);
-    } catch (_) {}
-    try {
-      final sess = await widget.api.sessions();
-      if (mounted) setState(() => _sessions = sess);
-    } catch (_) {}
-    try {
-      final b = await widget.api.backupStatus();
-      if (mounted) setState(() => _backup = b);
-    } catch (_) {}
-    try {
-      final st = await widget.api.systemStatus();
-      if (mounted) setState(() => _systemStatus = st);
-    } catch (_) {}
+    final failed = <String>[];
+    Future<void> fetch<T>(
+      String label,
+      Future<T> Function() load,
+      void Function(T) apply,
+    ) async {
+      if (!mounted) return;
+      try {
+        final value = await load();
+        if (mounted) apply(value);
+      } catch (_) {
+        failed.add(label);
+      }
+    }
+
+    await fetch(
+      _s.t('настройки', 'settings'),
+      widget.api.settings,
+      widget.onSettingsChanged,
+    );
+    await fetch(
+      _s.t('сессии', 'sessions'),
+      widget.api.sessions,
+      (v) => setState(() => _sessions = v),
+    );
+    await fetch(
+      _s.t('резервное копирование', 'backup'),
+      widget.api.backupStatus,
+      (v) => setState(() => _backup = v),
+    );
+    await fetch(
+      _s.t('состояние системы', 'status'),
+      widget.api.systemStatus,
+      (v) => setState(() => _systemStatus = v),
+    );
+    if (mounted) {
+      setState(
+        () => _loadError = failed.isEmpty
+            ? null
+            : "${_s.t('Не удалось обновить', 'Failed to refresh')} — ${failed.join(', ')}",
+      );
+    }
   }
 
   void _toast(String msg) {
@@ -139,6 +175,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ...body,
         'expected_version': widget.settings.version,
       });
+      if (!mounted) return;
       widget.onSettingsChanged(updated);
       if (okMessage != null) _toast(okMessage);
     } on ApiException catch (e) {
@@ -166,6 +203,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newPass.text,
       );
       await widget.onTokenUpdated(newToken);
+      if (!mounted) return;
       _curPass.clear();
       _newPass.clear();
       _toast(
@@ -183,14 +221,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _revokeSession(SessionInfo session) async {
+    if (session.current) {
+      await widget.onLogout();
+      return;
+    }
     try {
       await widget.api.revokeSession(session.id);
       _toast(_s.t('Сессия отозвана', 'Session revoked'));
-      if (session.current) {
-        await widget.onLogout();
-      } else {
-        await _loadAux();
-      }
+      if (mounted) await _loadAux();
     } on ApiException catch (e) {
       _toast(e.message);
     }
@@ -225,7 +263,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 await Clipboard.setData(ClipboardData(text: pretty));
                 if (ctx.mounted) {
                   Navigator.pop(ctx);
-                  _toast(_s.t('JSON скопирован в буфер обмена', 'JSON copied to clipboard'));
+                  _toast(
+                    _s.t(
+                      'JSON скопирован в буфер обмена',
+                      'JSON copied to clipboard',
+                    ),
+                  );
                 }
               },
               icon: const Icon(Icons.copy, size: 16),
@@ -267,6 +310,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
           children: [
+            if (_loadError != null) InlineAlert(message: _loadError!),
             if (_error != null) ...[
               InlineAlert(message: _error!),
               const SizedBox(height: 12),
@@ -311,7 +355,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     'display_name': _displayName.text.trim(),
                                   },
                                 },
-                                okMessage: _s.t('Профиль обновлён', 'Profile updated'),
+                                okMessage: _s.t(
+                                  'Профиль обновлён',
+                                  'Profile updated',
+                                ),
                               ),
                         child: Text(_s.save),
                       ),
@@ -557,7 +604,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
-                      _s.t('Автоматический ИИ-анализ новых писем', 'Auto-analyze incoming mail'),
+                      _s.t(
+                        'Автоматический ИИ-анализ новых писем',
+                        'Auto-analyze incoming mail',
+                      ),
                     ),
                     value: st.autoAnalyze,
                     onChanged: _saving
@@ -605,7 +655,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           minLines: 1,
                           maxLines: 3,
                           decoration: InputDecoration(
-                            labelText: _s.t('Подпись к черновикам', 'Reply signature'),
+                            labelText: _s.t(
+                              'Подпись к черновикам',
+                              'Reply signature',
+                            ),
                             hintText: _s.t('С уважением, …', 'Best regards, …'),
                           ),
                         ),
@@ -641,7 +694,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
-                      _s.t('Фоновая автосинхронизация почты', 'Background auto-sync'),
+                      _s.t(
+                        'Фоновая автосинхронизация почты',
+                        'Background auto-sync',
+                      ),
                     ),
                     subtitle: Text(
                       _s.t(
@@ -659,7 +715,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
-                      _s.t('Извлечение встреч при генерации черновика', 'Extract meetings during drafting'),
+                      _s.t(
+                        'Извлечение встреч при генерации черновика',
+                        'Extract meetings during drafting',
+                      ),
                     ),
                     value: st.extractMeetings,
                     onChanged: _saving
@@ -701,7 +760,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: Text(_s.t('Уведомления включены', 'Notifications enabled')),
+                    title: Text(
+                      _s.t('Уведомления включены', 'Notifications enabled'),
+                    ),
                     value: st.notificationsEnabled,
                     onChanged: _saving
                         ? null
@@ -902,13 +963,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       OutlinedButton.icon(
                         onPressed: widget.onLogout,
                         icon: const Icon(Icons.logout, size: 16),
-                        label: Text(_s.t('Выйти на этом устройстве', 'Sign out here')),
+                        label: Text(
+                          _s.t('Выйти на этом устройстве', 'Sign out here'),
+                        ),
                       ),
                       OutlinedButton.icon(
                         onPressed: widget.onLogoutAll,
                         icon: const Icon(Icons.phonelink_erase, size: 16),
                         label: Text(
-                          _s.t('Выйти на всех устройствах', 'Sign out everywhere'),
+                          _s.t(
+                            'Выйти на всех устройствах',
+                            'Sign out everywhere',
+                          ),
                         ),
                       ),
                     ],

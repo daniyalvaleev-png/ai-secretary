@@ -42,7 +42,8 @@ class _EmailScreenState extends State<EmailScreen> {
   bool _showManualDraft = false;
   bool _restoredLocalDraft = false;
   Timer? _poll;
-  Timer? _autosaveTimer;
+  bool _applying = false;
+  late final String _server = widget.api.baseUrl;
   StreamSubscription<AppEvent>? _events;
 
   @override
@@ -58,7 +59,6 @@ class _EmailScreenState extends State<EmailScreen> {
   @override
   void dispose() {
     _poll?.cancel();
-    _autosaveTimer?.cancel();
     _events?.cancel();
     _draft.removeListener(_onDraftChanged);
     _draft.dispose();
@@ -68,17 +68,29 @@ class _EmailScreenState extends State<EmailScreen> {
   S get _s => S.fromLanguage(widget.settings?.language);
 
   void _onDraftChanged() {
-    if (_email == null) return;
-    _autosaveTimer?.cancel();
+    if (_email == null || _applying) return;
+    // Persist immediately, including reverts, before the route can be popped.
     if (_draftEdited) {
-      _autosaveTimer = Timer(const Duration(milliseconds: 350), () {
+      unawaited(
         DraftStore.save(
-          widget.api.baseUrl,
+          _server,
           widget.login,
           widget.uid,
           _draft.text,
-        );
-      });
+          accountId: _email!.accountId,
+        ).catchError((Object error) {
+          if (mounted) {
+            _toast(
+              _s.t(
+                'Не удалось сохранить правки на устройстве',
+                'Failed to save local edits',
+              ),
+            );
+          }
+        }),
+      );
+    } else {
+      unawaited(DraftStore.clear(_server, widget.login, widget.uid));
     }
     if (mounted) setState(() {});
   }
@@ -89,9 +101,10 @@ class _EmailScreenState extends State<EmailScreen> {
       String? localDraft;
       if (_email == null && widget.login.isNotEmpty) {
         localDraft = await DraftStore.load(
-          widget.api.baseUrl,
+          _server,
           widget.login,
           widget.uid,
+          accountId: fetched.accountId,
         );
       }
       _apply(fetched, restoredLocalDraft: localDraft);
@@ -139,6 +152,7 @@ class _EmailScreenState extends State<EmailScreen> {
       }
     });
 
+    _applying = true;
     if (restoredLocalDraft != null &&
         restoredLocalDraft.trim().isNotEmpty &&
         restoredLocalDraft.trim() != e.draft.trim() &&
@@ -153,6 +167,7 @@ class _EmailScreenState extends State<EmailScreen> {
       _restoredLocalDraft = false;
     }
 
+    _applying = false;
     _poll?.cancel();
     if (e.busy) {
       _poll = Timer(const Duration(seconds: 2), _load);
@@ -225,7 +240,7 @@ class _EmailScreenState extends State<EmailScreen> {
         _draft.text,
         expectedRevision: e.revision,
       );
-      await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
+      await DraftStore.clear(_server, widget.login, e.uid);
       _apply(saved, replaceDraft: true);
       if (mounted) _toast(_s.t('Черновик сохранён', 'Draft saved'));
     } on ApiException catch (err) {
@@ -249,9 +264,10 @@ class _EmailScreenState extends State<EmailScreen> {
           _draft.text,
           expectedRevision: e.revision,
         );
-        await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
+        await DraftStore.clear(_server, widget.login, e.uid);
         _apply(saved, replaceDraft: true);
       }
+      if (!mounted) return;
       preview = await widget.api.preview(e.uid);
     } on ApiException catch (err) {
       if (mounted) {
@@ -291,7 +307,7 @@ class _EmailScreenState extends State<EmailScreen> {
 
     final sent = await _run(() => widget.api.send(e.uid, preview.previewToken));
     if (sent) {
-      await DraftStore.clear(widget.api.baseUrl, widget.login, e.uid);
+      await DraftStore.clear(_server, widget.login, e.uid);
     }
   }
 
@@ -307,8 +323,10 @@ class _EmailScreenState extends State<EmailScreen> {
         )) {
       return;
     }
-    await DraftStore.clear(widget.api.baseUrl, widget.login, widget.uid);
-    _act('redraft');
+    if (!mounted) return;
+    if (await _run(() => widget.api.action(widget.uid, 'redraft')) && mounted) {
+      await DraftStore.clear(_server, widget.login, widget.uid);
+    }
   }
 
   Future<void> _addToCalendar() async {
@@ -318,6 +336,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _reconcile(String resolution) async {
+    final revision = _email!.revision;
     final ok = await _ask(
       resolution == 'sent'
           ? _s.t('Подтвердить, что письмо ушло?', 'Mark as sent?')
@@ -334,7 +353,9 @@ class _EmailScreenState extends State<EmailScreen> {
       _s.t('Подтвердить', 'Confirm'),
     );
     if (!ok || !mounted) return;
-    await _run(() => widget.api.reconcileMessage(widget.uid, resolution));
+    await _run(
+      () => widget.api.reconcileMessage(widget.uid, resolution, revision),
+    );
   }
 
   @override
@@ -384,9 +405,8 @@ class _EmailScreenState extends State<EmailScreen> {
                     e.body.trim().isEmpty
                         ? _s.t('(пустое письмо)', '(empty message)')
                         : e.body.trim(),
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodyLarge?.copyWith(height: 1.45),
+                    style: Theme.of(context).textTheme.bodyLarge
+                        ?.copyWith(height: 1.45),
                   ),
                 ),
                 if (e.suggestedAction.isNotEmpty ||
@@ -537,14 +557,15 @@ class _EmailScreenState extends State<EmailScreen> {
             children: [
               FilledButton.tonal(
                 onPressed: _working ? null : () => _reconcile('sent'),
-                child: Text(
-                  _s.t('Письмо ушло (Отправлено)', 'Already sent'),
-                ),
+                child: Text(_s.t('Письмо ушло (Отправлено)', 'Already sent')),
               ),
               OutlinedButton(
                 onPressed: _working ? null : () => _reconcile('draft_ready'),
                 child: Text(
-                  _s.t('Не ушло (Вернуть черновик)', 'Not sent (Return to draft)'),
+                  _s.t(
+                    'Не ушло (Вернуть черновик)',
+                    'Not sent (Return to draft)',
+                  ),
                 ),
               ),
             ],
@@ -574,7 +595,10 @@ class _EmailScreenState extends State<EmailScreen> {
                 Text(
                   e.status == 'spam'
                       ? _s.t('Приглушено как спам', 'Muted as spam')
-                      : _s.t('Похоже на мошенничество', 'Potential phishing / fraud'),
+                      : _s.t(
+                          'Похоже на мошенничество',
+                          'Potential phishing / fraud',
+                        ),
                   style: TextStyle(color: fg, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 4),
@@ -702,7 +726,7 @@ class _EmailScreenState extends State<EmailScreen> {
         children: [
           TextField(
             controller: _draft,
-            readOnly: !editable,
+            readOnly: !editable || _working,
             minLines: 4,
             maxLines: 12,
             decoration: InputDecoration(

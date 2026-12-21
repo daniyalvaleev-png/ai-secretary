@@ -4,14 +4,10 @@ import '../api.dart';
 import '../ui.dart';
 
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({
-    super.key,
-    required this.api,
-    required this.onLoggedIn,
-  });
+  const LoginScreen({super.key, required this.api, required this.onLoggedIn});
 
   final ApiClient api;
-  final void Function(String login) onLoggedIn;
+  final Future<void> Function(String login) onLoggedIn;
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -28,11 +24,6 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _canRegisterOwner = false;
   bool _registerMode = false;
   String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-  }
 
   Future<void> _toggleRegisterMode() async {
     if (_registerMode) {
@@ -78,6 +69,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _submit() async {
+    if (_loading) return;
     final loginText = _login.text.trim();
     final passText = _password.text;
     if (loginText.isEmpty || passText.isEmpty) {
@@ -105,7 +97,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final login = _registerMode
           ? await widget.api.setupOwner(loginText, passText)
           : await widget.api.login(loginText, passText);
-      widget.onLoggedIn(login);
+      if (mounted) await widget.onLoggedIn(login);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } finally {
@@ -187,7 +179,10 @@ class _LoginScreenState extends State<LoginScreen> {
                             helperText: _registerMode
                                 ? 'Минимум 10 символов'
                                 : null,
-                            prefixIcon: const Icon(Icons.lock_outline, size: 20),
+                            prefixIcon: const Icon(
+                              Icons.lock_outline,
+                              size: 20,
+                            ),
                             suffixIcon: IconButton(
                               tooltip: _hidePassword
                                   ? 'Показать пароль'
@@ -254,9 +249,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ),
                                 )
                               : Text(
-                                  _registerMode
-                                      ? 'Создать владельца'
-                                      : 'Войти',
+                                  _registerMode ? 'Создать владельца' : 'Войти',
                                 ),
                         ),
                         const SizedBox(height: 8),

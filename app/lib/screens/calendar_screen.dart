@@ -116,9 +116,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
       _load();
     } on ApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 
@@ -451,6 +450,20 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   List<CalendarEvent> _conflicts = const [];
   List<FreeSlot> _freeSlots = const [];
 
+  @override
+  void initState() {
+    super.initState();
+    for (final field in [_date, _startTime, _endTime]) {
+      field.addListener(() {
+        setState(() {
+          _allowConflicts = false;
+          _conflicts = const [];
+          _freeSlots = const [];
+        });
+      });
+    }
+  }
+
   static String _todayIso() {
     final d = DateTime.now().add(const Duration(days: 1));
     return '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -475,17 +488,20 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
       _error = null;
     });
     try {
+      final interval = (_fullStart, _fullEnd);
       final res = await widget.api.checkCalendarConflicts(
         start: _fullStart,
         end: _fullEnd,
         excludeEventId: widget.existing?.id,
       );
+      if (!mounted || interval != (_fullStart, _fullEnd)) return;
       final slots = await widget.api.findFreeSlots(
         date: _date.text.trim(),
         durationMinutes: 60,
       );
-      if (mounted) {
+      if (mounted && interval == (_fullStart, _fullEnd)) {
         setState(() {
+          _allowConflicts = false;
           _conflicts = res.conflicts;
           _freeSlots = slots.take(4).toList();
         });
@@ -500,7 +516,10 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   Future<void> _submit() async {
     if (_title.text.trim().isEmpty) {
       setState(
-        () => _error = widget.s.t('Укажите название события', 'Title is required'),
+        () => _error = widget.s.t(
+          'Укажите название события',
+          'Title is required',
+        ),
       );
       return;
     }
@@ -608,9 +627,7 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
                   OutlinedButton.icon(
                     onPressed: _saving ? null : _checkConflictsAndSlots,
                     icon: const Icon(Icons.event_busy, size: 16),
-                    label: Text(
-                      s.t('Проверить конфликты', 'Check conflicts'),
-                    ),
+                    label: Text(s.t('Проверить конфликты', 'Check conflicts')),
                   ),
                 ],
               ),
@@ -639,7 +656,10 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
               if (_freeSlots.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Text(
-                  s.t('Свободные слоты на этот день:', 'Free slots on this day:'),
+                  s.t(
+                    'Свободные слоты на этот день:',
+                    'Free slots on this day:',
+                  ),
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,

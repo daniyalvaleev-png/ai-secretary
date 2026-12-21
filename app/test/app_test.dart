@@ -100,6 +100,9 @@ class FakeGateway {
       loggedOutOnServer = true;
       return http.Response('', 204);
     }
+    if (path == '/api/settings') {
+      return http.Response(jsonEncode({'onboarding_completed': true}), 200);
+    }
     if (path == '/api/me') return _json({'login': 'daniyal'});
     if (path == '/api/events') {
       final after = int.tryParse(req.url.queryParameters['after'] ?? '');
@@ -196,7 +199,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -283,7 +286,7 @@ void main() {
       ..['draft'] = 'Давай в 15:00';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -314,7 +317,7 @@ void main() {
     gw.emails[8]!['status'] = 'pending';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -330,7 +333,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -339,7 +342,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.widgetWithText(TextField, 'Адрес сервера'),
-      '192.168.0.10:8080/',
+      'https://192.168.0.10:8080/',
     );
     await tester.enterText(find.widgetWithText(TextField, 'Логин'), 'daniyal');
     await tester.enterText(
@@ -351,7 +354,7 @@ void main() {
 
     expect(gw.hosts.first, '192.168.0.10:8080');
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('server_url'), 'http://192.168.0.10:8080');
+    expect(prefs.getString('server_url'), 'https://192.168.0.10:8080');
     expect(find.text('Входящие'), findsOneWidget);
   });
 
@@ -362,7 +365,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -431,7 +434,7 @@ void main() {
     };
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -459,7 +462,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -479,7 +482,7 @@ void main() {
       ..['draft'] = 'Согласовано';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -514,7 +517,7 @@ void main() {
       ..['draft'] = 'Исходный черновик';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -541,7 +544,7 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({'session_token': 'tok'});
       final gw = FakeGateway()..coreUnavailable = true;
-      final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
       await tester.pumpWidget(SecretaryApp(api: api));
       await tester.pumpAndSettle();
 
@@ -566,7 +569,7 @@ void main() {
   ) async {
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..failLogout = true;
-    final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
     await tester.pumpWidget(SecretaryApp(api: api));
     await tester.pumpAndSettle();
 
@@ -599,7 +602,7 @@ void main() {
       final stalled = MockClient((_) => Completer<http.Response>().future);
       final api = ApiClient(
         httpClient: stalled,
-        baseUrl: 'http://gw',
+        baseUrl: 'https://gw',
         requestTimeout: const Duration(milliseconds: 50),
       )..token = 'tok';
 
@@ -629,7 +632,7 @@ void main() {
       ..['meeting_end'] = '2026-11-17 16:00';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -657,7 +660,7 @@ void main() {
         'end': '2026-11-17 16:00',
         'weekday': 'вторник',
       });
-      final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
       await tester.pumpWidget(SecretaryApp(api: api));
       await tester.pumpAndSettle();
 
@@ -688,7 +691,7 @@ void main() {
   ) async {
     SharedPreferences.setMockInitialValues({'session_token': 'expired-tok'});
     final gw = FakeGateway();
-    final api = ApiClient(httpClient: gw.client, baseUrl: 'http://gw');
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
     var unauthorizedCallbacks = 0;
     await tester.pumpWidget(SecretaryApp(api: api));
     final originalHandler = api.onUnauthorized;
@@ -730,6 +733,9 @@ void main() {
         final auth = req.headers['Authorization'] ?? '';
         if (path == '/api/logout') {
           return http.Response('', 204);
+        }
+        if (path == '/api/settings') {
+          return http.Response(jsonEncode({'onboarding_completed': true}), 200);
         }
         if (path == '/api/me') {
           final user = auth.replaceFirst('Bearer tok-', '');
@@ -800,7 +806,7 @@ void main() {
         return http.Response('', 404);
       });
 
-      final api = ApiClient(httpClient: client, baseUrl: 'http://gw');
+      final api = ApiClient(httpClient: client, baseUrl: 'https://gw');
       await tester.pumpWidget(SecretaryApp(api: api));
       await tester.pumpAndSettle();
 
@@ -835,8 +841,8 @@ void main() {
   test('durable cursor resumes per owner and acknowledges events', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({
-      'events_cursor|http://gw|alice': 1,
-      'events_cursor|http://gw|bob': 99,
+      'events_cursor|https://gw|alice': 1,
+      'events_cursor|https://gw|bob': 99,
     });
     final cursors = <String?>[];
     final acks = <int>[];
@@ -860,7 +866,7 @@ void main() {
         200,
       );
     });
-    final api = ApiClient(httpClient: mock, baseUrl: 'http://gw');
+    final api = ApiClient(httpClient: mock, baseUrl: 'https://gw');
     final live = LiveUpdates(api, login: 'alice');
     final seen = <int>[];
     final sub = live.stream.listen((e) => seen.add(e.id));
@@ -871,8 +877,8 @@ void main() {
       expect(seen, [2, 3]);
       expect(acks, [3]);
       final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getInt('events_cursor|http://gw|alice'), 3);
-      expect(prefs.getInt('events_cursor|http://gw|bob'), 99);
+      expect(prefs.getInt('events_cursor|https://gw|alice'), 3);
+      expect(prefs.getInt('events_cursor|https://gw|bob'), 99);
     } finally {
       live.stop();
       await sub.cancel();
@@ -880,75 +886,84 @@ void main() {
     }
   });
 
-  test('persisted pending ACK is flushed after transient failure and restart', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
-    SharedPreferences.setMockInitialValues({
-      'events_cursor|http://gw|alice': 1,
-    });
-    var failAck = true;
-    final acks = <int>[];
-    final firstAckAttempted = Completer<void>();
-    final secondAckSucceeded = Completer<void>();
-    final mock = MockClient((req) async {
-      if (req.url.path == '/api/events/ack') {
-        final after = jsonDecode(req.body)['after'] as int;
-        if (failAck) {
-          if (!firstAckAttempted.isCompleted) firstAckAttempted.complete();
-          return http.Response(jsonEncode({'error': 'temporary outage'}), 503);
+  test(
+    'persisted pending ACK is flushed after transient failure and restart',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({
+        'events_cursor|https://gw|alice': 1,
+      });
+      var failAck = true;
+      final acks = <int>[];
+      final firstAckAttempted = Completer<void>();
+      final secondAckSucceeded = Completer<void>();
+      final mock = MockClient((req) async {
+        if (req.url.path == '/api/events/ack') {
+          final after = jsonDecode(req.body)['after'] as int;
+          if (failAck) {
+            if (!firstAckAttempted.isCompleted) firstAckAttempted.complete();
+            return http.Response(
+              jsonEncode({'error': 'temporary outage'}),
+              503,
+            );
+          }
+          acks.add(after);
+          if (!secondAckSucceeded.isCompleted) secondAckSucceeded.complete();
+          return http.Response('', 204);
         }
-        acks.add(after);
-        if (!secondAckSucceeded.isCompleted) secondAckSucceeded.complete();
-        return http.Response('', 204);
+        final after = req.url.queryParameters['after'];
+        final events = after == '1'
+            ? [
+                {'id': 2, 'uid': 7, 'type': 'message.received'},
+              ]
+            : [];
+        return http.Response(
+          jsonEncode({'events': events, 'last_id': 2, 'durable': true}),
+          200,
+        );
+      });
+
+      // Session 1: receives event 2, ACK fails with 503, then client stops (simulated reload/restart).
+      final api1 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
+      final live1 = LiveUpdates(api1, login: 'alice');
+      final seen1 = <int>[];
+      final sub1 = live1.stream.listen((e) => seen1.add(e.id));
+      live1.start();
+      try {
+        await firstAckAttempted.future.timeout(const Duration(seconds: 4));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      } finally {
+        live1.stop();
+        await sub1.cancel();
+        live1.dispose();
       }
-      final after = req.url.queryParameters['after'];
-      final events = after == '1'
-          ? [
-              {'id': 2, 'uid': 7, 'type': 'message.received'},
-            ]
-          : [];
-      return http.Response(
-        jsonEncode({'events': events, 'last_id': 2, 'durable': true}),
-        200,
-      );
-    });
+      expect(seen1, [2]);
+      final prefsAfterCrash = await SharedPreferences.getInstance();
+      expect(prefsAfterCrash.getInt('events_cursor|https://gw|alice'), 2);
+      expect(prefsAfterCrash.getInt('events_ack_pending|https://gw|alice'), 2);
 
-    // Session 1: receives event 2, ACK fails with 503, then client stops (simulated reload/restart).
-    final api1 = ApiClient(httpClient: mock, baseUrl: 'http://gw');
-    final live1 = LiveUpdates(api1, login: 'alice');
-    final seen1 = <int>[];
-    final sub1 = live1.stream.listen((e) => seen1.add(e.id));
-    live1.start();
-    try {
-      await firstAckAttempted.future.timeout(const Duration(seconds: 4));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    } finally {
-      live1.stop();
-      await sub1.cancel();
-      live1.dispose();
-    }
-    expect(seen1, [2]);
-    final prefsAfterCrash = await SharedPreferences.getInstance();
-    expect(prefsAfterCrash.getInt('events_cursor|http://gw|alice'), 2);
-    expect(prefsAfterCrash.getInt('events_ack_pending|http://gw|alice'), 2);
-
-    // Session 2: Core recovers, new LiveUpdates instance flushes persisted ACK without duplicating event 2.
-    failAck = false;
-    final api2 = ApiClient(httpClient: mock, baseUrl: 'http://gw');
-    final live2 = LiveUpdates(api2, login: 'alice');
-    final seen2 = <int>[];
-    final sub2 = live2.stream.listen((e) => seen2.add(e.id));
-    live2.start();
-    try {
-      await secondAckSucceeded.future.timeout(const Duration(seconds: 4));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(acks, [2]);
-      expect(seen2, isEmpty);
-      final prefsAfterAck = await SharedPreferences.getInstance();
-      expect(prefsAfterAck.getInt('events_ack_pending|http://gw|alice'), isNull);
-    } finally {
-      live2.stop();
-      await sub2.cancel();
-      live2.dispose();
-    }
-  });
+      // Session 2: Core recovers, new LiveUpdates instance flushes persisted ACK without duplicating event 2.
+      failAck = false;
+      final api2 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
+      final live2 = LiveUpdates(api2, login: 'alice');
+      final seen2 = <int>[];
+      final sub2 = live2.stream.listen((e) => seen2.add(e.id));
+      live2.start();
+      try {
+        await secondAckSucceeded.future.timeout(const Duration(seconds: 4));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(acks, [2]);
+        expect(seen2, isEmpty);
+        final prefsAfterAck = await SharedPreferences.getInstance();
+        expect(
+          prefsAfterAck.getInt('events_ack_pending|https://gw|alice'),
+          isNull,
+        );
+      } finally {
+        live2.stop();
+        await sub2.cancel();
+        live2.dispose();
+      }
+    },
+  );
 }

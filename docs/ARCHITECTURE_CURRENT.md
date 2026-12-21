@@ -1,6 +1,6 @@
 # Как устроен ИИ-секретарь сегодня (v0.5.0)
 
-Актуальный срез ветки `feature/v0.5.0-user-flow-settings` поверх проверенного `review/v0.4.0` (`6df0a2e`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
+Срез `review/v0.5.0` с исправлениями для `feature/v0.5.0-user-flow-settings` поверх проверенного `review/v0.4.0` (`6df0a2e`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
 
 ```mermaid
 flowchart LR
@@ -20,17 +20,17 @@ flowchart LR
 ## Границы доверия и микросервисы
 
 - **`go-gateway` (Core, единый владелец бизнес-состояния и сессий):**
-  - Управляет пользователями, сессиями с `device_label` и отзывом (`GET/DELETE /api/sessions`, `POST /api/security/change-password`, `POST /api/logout-all`), первичным созданием владельца (`POST /api/setup/owner` при пустой БД).
+  - Управляет пользователями, сессиями с `device_label` и отзывом (`GET /api/sessions` и `DELETE /api/sessions/{id}`, `POST /api/security/change-password`, `POST /api/logout-all`), первичным созданием владельца (`POST /api/setup/owner` в новом локальном однопользовательском экземпляре).
   - Владеет транзакционной схемой SQLite `v9` (`PRAGMA user_version = 9`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
   - Выполняет фоновые операции через `durable_jobs` и `job_attempts` с атомарным захватом lease, heartbeat, fencing старых воркеров, backoff с jitter, отменой и DLQ.
-  - Публикует owner-scoped события в `outbox_events` / `outbox_deliveries` в тех же транзакциях, применяя `notifications.enabled`, `urgent_only` и `quiet_hours` в IANA часовом поясе владельца.
+  - Публикует owner-scoped события в `outbox_events` / `outbox_deliveries` в тех же транзакциях, а при чтении применяет к флагу important настройки `notifications.enabled`, `urgent_only` и `quiet_hours` в IANA часовом поясе владельца.
   - Шифрует учётные данные почтовых аккаунтов (AES-256-GCM с `MAIL_CREDENTIALS_KEY`), применяет SSRF-защиту и никогда не передаёт почтовые секреты в Agent, Calendar MCP или UI.
-  - Требует подписанный `preview_token` с ограниченным сроком действия для каждой отправки письма (`require_send_confirmation` неизменяемо `true`); при неопределённом исходе (`send_unknown`) блокирует повтор до ручной сверки владельцем (`POST /api/emails/{id}/reconcile`).
+  - Требует подписанный `preview_token` с ограниченным сроком действия для каждой отправки письма (`require_send_confirmation` неизменяемо `true`); при неопределённом исходе (`send_unknown`) блокирует повтор до ручной сверки владельцем (`POST /api/emails/{id}/reconcile`, обязательны `resolution` и `expected_revision`).
 - **`calendar-mcp` (изолированный Go-микросервис календаря, SQLite `v2`):**
-  - Доступен только из внутренней Docker-сети (`calendar_internal`, без публикации портов на хост) и принимает запросы от Core с HMAC-подписью, TTL, replay-защитой (nonce) и проверкой межсервисных scopes.
+  - Нативно слушает loopback. В Compose доступен из внутренней Docker-сети (`calendar_internal`, без публикации портов на хост) и принимает запросы от Core с HMAC-подписью, TTL, replay-защитой (nonce) и проверкой межсервисных scopes.
   - Изолирует все операции (`list`, `create`, `update`, `delete`, `conflicts`, `free_slots`) по доверенному `owner_id`; исторические записи без владельца не присваиваются автоматически и переводятся только операторским `adopt-legacy` с подтверждённым манифестом.
 - **`agent` (Python FastAPI :8090):**
-  - Не имеет БД, почтовых секретов и сетевого доступа к Calendar MCP; принимает только `POST /draft/scoped` с `extra="forbid"`, валидируя IANA timezone, язык (`ru`/`en`), тон ответа (`reply_tone`) и флаг `extract_meetings`.
+  - Не имеет БД, почтовых секретов и в Compose не имеет сетевого доступа к Calendar MCP; принимает только `POST /draft/scoped` с `extra="forbid"`, проверяет IANA timezone, нормализует язык, применяет известные значения `reply_tone` и флаг `extract_meetings`. Список тонов ограничивает Core.
   - Работает напрямую через `ollama==0.6.3` без `LangGraph`/`LangChain`/`orjson`.
 - **`app` (Flutter Web / Desktop / Android):**
   - `SecretaryApp` загружает серверные `UserSettings` до монтирования `WorkspaceShell`, управляя живой темой (`light`/`dark`/`system`) и локалью (`ru`/`en`), различая `401` и сетевые сбои.
@@ -40,8 +40,8 @@ flowchart LR
 
 | Хранилище | Версия | Основные таблицы и гарантии |
 |---|---|---|
-| Core SQLite (`secretary.db`) | **v9** | `users`, `sessions` (+`device_label`), `user_settings` (+`display_name`, `theme_mode`, `onboarding_completed`, `automation_json`), `mail_accounts`, `messages`, `durable_jobs`, `job_attempts`, `durable_workers`, `outbox_events`, `outbox_deliveries`, `idempotency_keys`, legacy `emails`/`processed_uids` (сохранены без удаления). |
-| Calendar SQLite (`calendar.db`) | **v2** | `events` (с `owner_id`, IANA timezone, revision, source/source_ref, идемпотентностью), `legacy_adoptions`. |
-| Клиент (`SharedPreferences`) | — | URL сервера, токен сессии (см. риск `R33-R03`), персистентные курсоры/ACK Outbox и локальные черновики `DraftStore` с ключом `(baseUrl, login, uid)`. |
+| Core SQLite (`secretary.db`) | **v9** | `users`, `sessions` (+`device_label`), `user_settings` (+`display_name`, `theme_mode`, `onboarding_completed`, `automation_json`), `mail_accounts`, `messages`, `durable_jobs`, `job_attempts`, `outbox_state`, `outbox_events`, `outbox_deliveries`, `message_calendar_links`, legacy `emails`/`processed_uids` (сохранены без удаления). |
+| Calendar SQLite (`calendar.db`) | **v2** | `events` (с `owner_id`, IANA timezone, revision, source/source_ref, идемпотентностью), `calendar_legacy_adoptions`, `calendar_service_nonces`, `calendar_idempotency`. |
+| Клиент (`SharedPreferences`) | — | URL сервера, токен сессии только нативно (Web хранит его в памяти страницы, риск `R33-R03` остаётся), персистентные курсоры/ACK Outbox и локальные черновики `DraftStore` с ключом `(baseUrl, login, uid)` и идентификатором аккаунта в новой записи. |
 
 [Выпуск v0.5.0](RELEASE_V0.5.0.md) · [Архитектура очередей](ARCHITECTURE_DURABLE_JOBS.md) · [Эксплуатация](OPERATIONS_QUEUE.md) · [Целевая схема](ARCHITECTURE_TARGET.md)

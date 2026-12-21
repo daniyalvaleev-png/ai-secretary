@@ -136,10 +136,33 @@ class _EmailsScreenState extends State<EmailsScreen> {
     );
   }
 
+  @override
+  void didUpdateWidget(covariant EmailsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.accounts == widget.accounts) return;
+    if (_accountFilter != null &&
+        !widget.accounts.any((a) => a.id == _accountFilter)) {
+      _accountFilter = null;
+    }
+    _load();
+  }
+
+  int _request = 0;
+  void _searchChanged(String value) {
+    setState(() => _request++);
+    _reloadSoon?.cancel();
+    _reloadSoon = Timer(const Duration(milliseconds: 250), _load);
+  }
+
   Future<void> _load() async {
+    if (!mounted) return;
+    final request = ++_request;
     try {
-      final emails = await widget.api.emails(accountId: _accountFilter);
-      if (!mounted) return;
+      final emails = await widget.api.emails(
+        accountId: _accountFilter,
+        query: _search.text.trim(),
+      );
+      if (!mounted || request != _request) return;
       final waiting = emails.where((e) => e.needsDecision).length;
       widget.onWaitingChanged?.call(waiting);
       setState(() {
@@ -147,7 +170,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
         _error = null;
       });
     } on ApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted && request == _request) setState(() => _error = e.message);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -190,7 +213,10 @@ class _EmailsScreenState extends State<EmailsScreen> {
       builder: (ctx) => AlertDialog(
         title: Text(_s.t('Выйти?', 'Sign out?')),
         content: Text(
-          _s.t('Ты вошёл как ${widget.login}.', 'Signed in as ${widget.login}.'),
+          _s.t(
+            'Ты вошёл как ${widget.login}.',
+            'Signed in as ${widget.login}.',
+          ),
         ),
         actions: [
           TextButton(
@@ -215,7 +241,10 @@ class _EmailsScreenState extends State<EmailsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(
-          _s.t('Выход не подтверждён сервером', 'Logout not confirmed by server'),
+          _s.t(
+            'Выход не подтверждён сервером',
+            'Logout not confirmed by server',
+          ),
         ),
         content: Text(
           _s.t(
@@ -342,7 +371,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: TextField(
               controller: _search,
-              onChanged: (_) => setState(() {}),
+              onChanged: _searchChanged,
               decoration: InputDecoration(
                 hintText: _s.t('Поиск по письмам', 'Search emails'),
                 prefixIcon: const Icon(Icons.search, size: 20),
@@ -352,7 +381,10 @@ class _EmailsScreenState extends State<EmailsScreen> {
                     : IconButton(
                         tooltip: _s.t('Очистить', 'Clear'),
                         icon: const Icon(Icons.close, size: 18),
-                        onPressed: () => setState(_search.clear),
+                        onPressed: () {
+                          _search.clear();
+                          _searchChanged('');
+                        },
                       ),
               ),
             ),
@@ -470,7 +502,10 @@ class _EmailsScreenState extends State<EmailsScreen> {
                       onPressed: widget.onOpenAccounts,
                       icon: const Icon(Icons.add, size: 18),
                       label: Text(
-                        _s.t('Подключить почтовый аккаунт', 'Connect mail account'),
+                        _s.t(
+                          'Подключить почтовый аккаунт',
+                          'Connect mail account',
+                        ),
                       ),
                     )
                   : null)

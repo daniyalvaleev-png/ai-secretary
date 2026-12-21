@@ -177,6 +177,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         ...patch,
         'expected_version': _settings.version,
       });
+      if (!mounted) return false;
       _settings = updated;
       widget.onSettingsUpdated(updated);
       return true;
@@ -222,7 +223,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ? sender
           : _accImapUser.text.trim();
       final payload = <String, dynamic>{
-        'provider': 'imap',
+        if (_createdAccount == null) 'provider': 'imap',
         'display_name': _accName.text.trim().isEmpty
             ? sender
             : _accName.text.trim(),
@@ -234,16 +235,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         'smtp_host': _accSmtpHost.text.trim(),
         'smtp_port': smtpPort,
         'smtp_username': user,
-        if (_accSmtpPass.text.isNotEmpty)
-          'smtp_password': _accSmtpPass.text
-        else if (_accImapPass.text.isNotEmpty)
-          'smtp_password': _accImapPass.text,
+        if (_accSmtpPass.text.isNotEmpty) 'smtp_password': _accSmtpPass.text,
         'sync_interval_seconds': _syncInterval,
         'is_default': true,
       };
       final acc = _createdAccount == null
           ? await widget.api.createAccount(payload)
           : await widget.api.updateAccount(_createdAccount!.id, payload);
+      if (!mounted) return;
       _createdAccount = acc;
       _accImapPass.clear();
       _accSmtpPass.clear();
@@ -366,7 +365,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 ? null
                 : () async {
                     await _savePatch({'onboarding_completed': true});
-                    if (mounted) widget.onCompleted();
+                    if (mounted && _settings.onboardingCompleted) {
+                      widget.onCompleted();
+                    }
                   },
             child: Text(_s.skip),
           ),
@@ -454,7 +455,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         TextField(
           controller: _displayName,
           decoration: InputDecoration(
-            labelText: _s.t('Ваше имя (отображается в профиле)', 'Display name'),
+            labelText: _s.t(
+              'Ваше имя (отображается в профиле)',
+              'Display name',
+            ),
             hintText: _s.t('Например, Даниял', 'e.g. Alex'),
             prefixIcon: const Icon(Icons.badge_outlined, size: 20),
           ),
@@ -532,7 +536,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         TextField(
           controller: _customTz,
           decoration: InputDecoration(
-            labelText: _s.t('Или введите любой IANA-пояс', 'Or enter any IANA zone'),
+            labelText: _s.t(
+              'Или введите любой IANA-пояс',
+              'Or enter any IANA zone',
+            ),
             hintText: 'Europe/Moscow',
             prefixIcon: const Icon(Icons.public, size: 20),
           ),
@@ -642,20 +649,33 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           controller: _accImapPass,
           obscureText: true,
           decoration: InputDecoration(
-            labelText: _s.t('Пароль приложения (IMAP/SMTP)', 'App password'),
+            labelText: _s.t('Пароль приложения IMAP', 'IMAP app password'),
             helperText: _createdAccount?.hasImapPassword == true
-                ? _s.t('Пароль сохранён (не отображается)', 'Password saved (hidden)')
+                ? _s.t(
+                    'Пароль сохранён (не отображается)',
+                    'Password saved (hidden)',
+                  )
                 : null,
           ),
         ),
+        TextField(
+          controller: _accSmtpPass,
+          obscureText: true,
+          decoration: InputDecoration(
+            labelText: _s.t('Пароль приложения SMTP', 'SMTP app password'),
+          ),
+        ),
         const SizedBox(height: 14),
-        Row(
+        Wrap(
           children: [
             FilledButton.tonalIcon(
               onPressed: _busy ? null : _saveAndTestAccount,
               icon: const Icon(Icons.network_check, size: 18),
               label: Text(
-                _s.t('Сохранить и проверить соединение', 'Save & test connection'),
+                _s.t(
+                  'Сохранить и проверить соединение',
+                  'Save & test connection',
+                ),
               ),
             ),
             if (_createdAccount != null) ...[
@@ -670,7 +690,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             isError: !_testResult!.ok,
             title: _testResult!.ok
                 ? _s.t('Подключение успешно', 'Connection verified')
-                : _s.t('Есть проблемы подключения', 'Connection issues detected'),
+                : _s.t(
+                    'Есть проблемы подключения',
+                    'Connection issues detected',
+                  ),
             message: [
               if (_testResult!.imap.tested)
                 'IMAP: ${_testResult!.imap.ok ? "OK" : _testResult!.imap.message}',
@@ -712,7 +735,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         const SizedBox(height: 16),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text(_s.t('Автоматический ИИ-анализ писем', 'Automatic AI analysis')),
+          title: Text(
+            _s.t('Автоматический ИИ-анализ писем', 'Automatic AI analysis'),
+          ),
           subtitle: Text(
             _s.t(
               'Определять срочность, подозрительность и рекомендации для новых писем',
@@ -724,7 +749,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text(_s.t('Извлечение встреч из писем', 'Extract meetings from emails')),
+          title: Text(
+            _s.t('Извлечение встреч из писем', 'Extract meetings from emails'),
+          ),
           subtitle: Text(
             _s.t(
               'Находить дату/время и проверять конфликты в локальном календаре',
@@ -736,7 +763,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text(_s.t('Тихие часы (22:00–08:00)', 'Quiet hours (22:00–08:00)')),
+          title: Text(
+            _s.t('Тихие часы (22:00–08:00)', 'Quiet hours (22:00–08:00)'),
+          ),
           subtitle: Text(
             _s.t(
               'Отключать системные уведомления ночью по вашему часовому поясу',
@@ -788,7 +817,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                _s.t('Профиль и параметры сохранены', 'Profile & preferences saved'),
+                _s.t(
+                  'Профиль и параметры сохранены',
+                  'Profile & preferences saved',
+                ),
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),

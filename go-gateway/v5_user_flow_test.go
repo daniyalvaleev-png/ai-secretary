@@ -254,13 +254,31 @@ func TestV050InitialOwnerSetupGuard(t *testing.T) {
 	}
 	prevDB, prevOwner := db, ownerLogin
 	db = database
-	ownerLogin = ""
+	ownerLogin = "alice"
+	t.Setenv("LOCAL_OWNER_SETUP", "1")
 	t.Cleanup(func() { database.Close(); db = prevDB; ownerLogin = prevOwner })
 
 	srv := httptest.NewServer(newAPIHandler(nil, &App{RuntimeContext: context.Background()}))
 	defer srv.Close()
 	f := scopedFixture{server: srv}
 
+	for _, origin := range []string{"https://other.invalid", "null"} {
+		r := httptest.NewRequest("POST", "http://127.0.0.1:8080/api/setup/owner", nil)
+		r.RemoteAddr = "127.0.0.1:3333"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		newAuthHandlers().setupOwner(w, r)
+		if w.Code != 403 {
+			t.Fatal("foreign setup origin accepted")
+		}
+	}
+	t.Setenv("LOCAL_OWNER_SETUP", "0")
+	apiCall(t, f, "POST", "/api/setup/owner", "", "{}", 403)
+	t.Setenv("LOCAL_OWNER_SETUP", "1")
+	if !canSetup(context.Background()) {
+		t.Fatal("empty instance not eligible")
+	}
 	st1 := decodeAPI[map[string]any](t, apiCall(t, f, "GET", "/api/setup/status", "", "", 200))
 	if st1["initialized"] != false {
 		t.Fatalf("empty db reported initialized: %+v", st1)
@@ -310,7 +328,8 @@ func TestV050AccountPurgeBackupExportAndReconcile(t *testing.T) {
 	// Reconcile send_unknown -> sent works for owner 1, denied for owner 2.
 	apiCall(t, f, "POST", "/api/emails/701/reconcile", tok2, `{"resolution":"sent"}`, 404)
 	apiCall(t, f, "POST", "/api/emails/701/reconcile", tok1, `{"resolution":"invalid"}`, 400)
-	apiCall(t, f, "POST", "/api/emails/701/reconcile", tok1, `{"resolution":"sent"}`, 200)
+	apiCall(t, f, "POST", "/api/emails/701/reconcile", tok1, `{"resolution":"sent"}`, 409)
+	apiCall(t, f, "POST", "/api/emails/701/reconcile", tok1, `{"resolution":"sent","expected_revision":1}`, 200)
 	migrationScalar(t, database, "sent", `SELECT status FROM messages WHERE id=701`)
 
 	// Purge requires confirm:true and archived state.
@@ -321,6 +340,10 @@ func TestV050AccountPurgeBackupExportAndReconcile(t *testing.T) {
 	// Cross-owner purge denied (404).
 	apiCall(t, f, "POST", "/api/accounts/11/purge", tok2, `{"confirm":true}`, 404)
 
+	migrationExec(t, database, `UPDATE messages SET calendar_status='unknown' WHERE id=701`)
+	apiCall(t, f, "POST", "/api/accounts/11/purge", tok1, `{"confirm":true}`, 409)
+	migrationScalar(t, database, 1, `SELECT count(*) FROM messages WHERE id=701`)
+	migrationExec(t, database, `UPDATE messages SET calendar_status='failed' WHERE id=701`)
 	// Owner 1 purges archived account 11 cleanly; account 12 and owner 2's account 21 remain intact.
 	apiCall(t, f, "POST", "/api/accounts/11/purge", tok1, `{"confirm":true}`, 204)
 	migrationScalar(t, database, 0, `SELECT count(*) FROM mail_accounts WHERE id=11`)
@@ -372,4 +395,55 @@ func TestV050AgentDraftForwardsReplyToneExtractMeetingsAndSignature(t *testing.T
 		t.Fatalf("expected formal tone and extract_meetings=false forwarded, got: %+v", seenReq)
 	}
 	migrationScalar(t, database, "Hello, thanks for reaching out.\n\nBest regards, Alice", `SELECT draft FROM messages WHERE id=801`)
+}
+
+func TestReviewSessionFenceAndRollback(t *testing.T) {
+	database, q := durableFixture(t)
+	tok, _, err := newSession(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = revokeAllUserSessions(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = issueSession(database, 1, "stale", 1); err == nil {
+		t.Fatal("stale password check issued session")
+	}
+	if _, ok := userBySession(tok); ok {
+		t.Fatal("revoked session accepted")
+	}
+	const original = "synthetic-pass-123"
+	if err = setPassword("fixture-1", original); err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err = newSession(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationExec(t, database, `CREATE TRIGGER reject_new_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'unavailable'); END`)
+	srv := httptest.NewServer(newAPIHandler(nil, durableApp(t, database, q)))
+	defer srv.Close()
+	f := scopedFixture{server: srv}
+	apiCall(t, f, "POST", "/api/security/change-password", tok, `{"current_password":"synthetic-pass-123","new_password":"synthetic-pass-456"}`, 500)
+	apiCall(t, f, "GET", "/api/me", tok, "", 200)
+	if _, ok := checkPassword("fixture-1", original); !ok {
+		t.Fatal("password changed despite rollback")
+	}
+}
+
+func TestReviewSetupLegacyAndFailure(t *testing.T) {
+	database, _ := durableFixture(t)
+	t.Setenv("LOCAL_OWNER_SETUP", "1")
+	ownerLogin = "alice"
+	migrationExec(t, database, `DELETE FROM users`)
+	migrationExec(t, database, `INSERT INTO processed_uids(uid) VALUES (99)`)
+	if canSetup(context.Background()) {
+		t.Fatal("legacy data eligible")
+	}
+	migrationExec(t, database, `DROP TABLE processed_uids`)
+	w := httptest.NewRecorder()
+	handleSetupStatus(w, httptest.NewRequest("GET", "/api/setup/status", nil))
+	if w.Code != 503 {
+		t.Fatal("DB failure masked as empty setup")
+	}
 }

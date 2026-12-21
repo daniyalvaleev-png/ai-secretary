@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'models.dart';
 
-/// Адрес шлюза. Меняется без правки кода: flutter run --dart-define=API_URL=http://192.168.0.10:8080
+/// Адрес шлюза. Меняется без правки кода: flutter run --dart-define=API_URL=https://192.168.0.10:8080
 const apiUrl = String.fromEnvironment(
   'API_URL',
   defaultValue: 'http://127.0.0.1:8080',
@@ -148,6 +148,27 @@ class ApiClient {
     CancelToken? cancelToken,
     Map<String, String>? extraHeaders,
   }) async {
+    final originalToken = token;
+    final server = baseUrl;
+    final endpoint = Uri.tryParse(server.isEmpty ? Uri.base.origin : server);
+    if (endpoint == null ||
+        endpoint.host.isEmpty ||
+        endpoint.userInfo.isNotEmpty ||
+        endpoint.hasQuery ||
+        endpoint.hasFragment ||
+        (endpoint.path.isNotEmpty && endpoint.path != '/') ||
+        !(endpoint.scheme == 'https' ||
+            (endpoint.scheme == 'http' &&
+                const {
+                  'localhost',
+                  '127.0.0.1',
+                  '::1',
+                }.contains(endpoint.host)))) {
+      throw ApiException(
+        0,
+        'Для удалённого сервера требуется HTTPS без логина и пароля',
+      );
+    }
     final uri = Uri.parse('$baseUrl$path');
     final effectiveTimeout = timeout ?? requestTimeout;
     final headers = {..._headers, ...?extraHeaders};
@@ -180,6 +201,9 @@ class ApiClient {
       );
     }
 
+    if (originalToken != token || server != baseUrl) {
+      throw ApiException(0, 'Сессия изменилась', code: 'session_changed');
+    }
     final text = utf8.decode(resp.bodyBytes);
     dynamic data;
     if (text.isNotEmpty) {
@@ -294,17 +318,12 @@ class ApiClient {
     String currentPassword,
     String newPassword,
   ) async {
-    final data =
-        await _send(
-              'POST',
-              '/api/security/change-password',
-              body: {
-                'current_password': currentPassword,
-                'new_password': newPassword,
-              },
-              notifyUnauthorized: false,
-            )
-            as Map<String, dynamic>;
+    final data = await _send(
+      'POST',
+      '/api/security/change-password',
+      body: {'current_password': currentPassword, 'new_password': newPassword},
+      notifyUnauthorized: false,
+    ) as Map<String, dynamic>;
     token = data['token'] as String;
     return token!;
   }
@@ -323,8 +342,11 @@ class ApiClient {
 
   // --- Mail Accounts ---
 
-  Future<List<MailAccount>> accounts() async {
-    final data = await _send('GET', '/api/accounts');
+  Future<List<MailAccount>> accounts({bool includeArchived = false}) async {
+    final data = await _send(
+      'GET',
+      includeArchived ? '/api/accounts?include_archived=1' : '/api/accounts',
+    );
     final list = data is List
         ? data
         : (data is Map<String, dynamic> ? data['accounts'] as List? : null) ??
@@ -371,11 +393,10 @@ class ApiClient {
   Future<ConnectionTestResult> testAccount(int id) async =>
       ConnectionTestResult.fromJson(
         await _send(
-              'POST',
-              '/api/accounts/$id/test',
-              timeout: const Duration(seconds: 25),
-            )
-            as Map<String, dynamic>,
+          'POST',
+          '/api/accounts/$id/test',
+          timeout: const Duration(seconds: 25),
+        ) as Map<String, dynamic>,
       );
 
   Future<dynamic> triggerAccountSync(int id) =>
@@ -439,15 +460,17 @@ class ApiClient {
     ),
   );
 
-  Future<Email> reconcileMessage(int uid, String resolution) async =>
-      Email.fromJson(
-        await _send(
-              'POST',
-              '/api/emails/$uid/reconcile',
-              body: {'resolution': resolution},
-            )
-            as Map<String, dynamic>,
-      );
+  Future<Email> reconcileMessage(
+    int uid,
+    String resolution,
+    int revision,
+  ) async => Email.fromJson(
+    await _send(
+      'POST',
+      '/api/emails/$uid/reconcile',
+      body: {'resolution': resolution, 'expected_revision': revision},
+    ) as Map<String, dynamic>,
+  );
 
   Future<void> deleteEmail(int uid) async {
     await _send('DELETE', '/api/emails/$uid');
@@ -508,22 +531,19 @@ class ApiClient {
     bool allowConflicts = false,
     String? timezone,
   }) async {
-    final data =
-        await _send(
-              'POST',
-              '/api/calendar/events',
-              timeout: const Duration(seconds: 25),
-              body: {
-                'title': title,
-                'start': start,
-                'end': end,
-                if (description.isNotEmpty) 'description': description,
-                if (allowConflicts) 'allow_conflicts': true,
-                if (timezone != null && timezone.isNotEmpty)
-                  'timezone': timezone,
-              },
-            )
-            as Map<String, dynamic>;
+    final data = await _send(
+      'POST',
+      '/api/calendar/events',
+      timeout: const Duration(seconds: 25),
+      body: {
+        'title': title,
+        'start': start,
+        'end': end,
+        if (description.isNotEmpty) 'description': description,
+        if (allowConflicts) 'allow_conflicts': true,
+        if (timezone != null && timezone.isNotEmpty) 'timezone': timezone,
+      },
+    ) as Map<String, dynamic>;
     return CalendarEvent.fromJson(
       (data['event'] as Map<String, dynamic>?) ?? data,
     );
@@ -538,21 +558,19 @@ class ApiClient {
     int? expectedRevision,
     bool allowConflicts = false,
   }) async {
-    final data =
-        await _send(
-              'PATCH',
-              '/api/calendar/events/${Uri.encodeComponent(id)}',
-              timeout: const Duration(seconds: 25),
-              body: {
-                'title': title,
-                'start': start,
-                'end': end,
-                'description': description,
-                'expected_revision': ?expectedRevision,
-                if (allowConflicts) 'allow_conflicts': true,
-              },
-            )
-            as Map<String, dynamic>;
+    final data = await _send(
+      'PATCH',
+      '/api/calendar/events/${Uri.encodeComponent(id)}',
+      timeout: const Duration(seconds: 25),
+      body: {
+        'title': title,
+        'start': start,
+        'end': end,
+        'description': description,
+        'expected_revision': ?expectedRevision,
+        if (allowConflicts) 'allow_conflicts': true,
+      },
+    ) as Map<String, dynamic>;
     return CalendarEvent.fromJson(
       (data['event'] as Map<String, dynamic>?) ?? data,
     );
@@ -572,28 +590,25 @@ class ApiClient {
     String? excludeEventId,
   }) async => CalendarConflictResult.fromJson(
     await _send(
-          'POST',
-          '/api/calendar/conflicts',
-          body: {
-            'start': start,
-            'end': end,
-            if (excludeEventId != null && excludeEventId.isNotEmpty)
-              'exclude_event_id': excludeEventId,
-          },
-        )
-        as Map<String, dynamic>,
+      'POST',
+      '/api/calendar/conflicts',
+      body: {
+        'start': start,
+        'end': end,
+        if (excludeEventId != null && excludeEventId.isNotEmpty)
+          'exclude_event_id': excludeEventId,
+      },
+    ) as Map<String, dynamic>,
   );
 
   Future<List<FreeSlot>> findFreeSlots({
     required String date,
     int durationMinutes = 60,
   }) async {
-    final data =
-        await _send(
-              'GET',
-              '/api/calendar/free-slots?date=$date&duration_minutes=$durationMinutes',
-            )
-            as Map<String, dynamic>;
+    final data = await _send(
+      'GET',
+      '/api/calendar/free-slots?date=$date&duration_minutes=$durationMinutes',
+    ) as Map<String, dynamic>;
     return ((data['slots'] as List?) ?? const [])
         .map((e) => FreeSlot.fromJson(e as Map<String, dynamic>))
         .toList();

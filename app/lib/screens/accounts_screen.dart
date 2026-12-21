@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../draft_store.dart';
 import '../l10n.dart';
 import '../models.dart';
 import '../ui.dart';
@@ -13,11 +14,13 @@ class AccountsScreen extends StatefulWidget {
   const AccountsScreen({
     super.key,
     required this.api,
+    required this.login,
     this.settings,
     this.onAccountsChanged,
   });
 
   final ApiClient api;
+  final String login;
   final UserSettings? settings;
   final void Function(List<MailAccount> accounts)? onAccountsChanged;
 
@@ -41,9 +44,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
 
   Future<void> _load() async {
     try {
-      final list = await widget.api.accounts();
+      final list = await widget.api.accounts(includeArchived: true);
       if (!mounted) return;
-      widget.onAccountsChanged?.call(list);
+      widget.onAccountsChanged?.call(list.where((a) => !a.archived).toList());
       setState(() {
         _accounts = list;
         _error = null;
@@ -100,10 +103,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
     await _withBusy(acc.id, () async {
       await widget.api.triggerAccountSync(acc.id);
       _toast(
-        _s.t(
-          'Синхронизация поставлена в очередь',
-          'Synchronization queued',
-        ),
+        _s.t('Синхронизация поставлена в очередь', 'Synchronization queued'),
       );
       await _load();
     });
@@ -163,7 +163,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(_s.t('Удалить аккаунт навсегда?', 'Permanently delete account?')),
+        title: Text(
+          _s.t('Удалить аккаунт навсегда?', 'Permanently delete account?'),
+        ),
         content: Text(
           _s.t(
             'Будут безвозвратно удалены архивный аккаунт ${acc.sender} и все его локальные письма/история синхронизации.',
@@ -184,7 +186,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
     if (ok != true) return;
     await _withBusy(acc.id, () async {
+      final server = widget.api.baseUrl;
       await widget.api.purgeAccount(acc.id);
+      await DraftStore.clearAccount(server, widget.login, acc.id);
       _toast(_s.t('Аккаунт удалён', 'Account deleted'));
       await _load();
     });
@@ -274,9 +278,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
                               _s.t('Архивные аккаунты', 'Archived accounts'),
                               style: Theme.of(context).textTheme.titleSmall
                                   ?.copyWith(
-                                    color: Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant,
                                     fontWeight: FontWeight.w700,
                                   ),
                             ),
@@ -402,7 +406,10 @@ class _AccountsScreenState extends State<AccountsScreen> {
                 isError: !test.ok,
                 title: test.ok
                     ? _s.t('Проверка подключения: ОК', 'Connection test: OK')
-                    : _s.t('Проверка подключения: ошибка', 'Connection test: failed'),
+                    : _s.t(
+                        'Проверка подключения: ошибка',
+                        'Connection test: failed',
+                      ),
                 message: [
                   if (test.imap.tested)
                     'IMAP: ${test.imap.ok ? "OK" : test.imap.message}',
@@ -624,9 +631,13 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                       ActionChip(
                         label: Text(p.name),
                         onPressed: () => setState(() {
-                          if (p.imapHost.isNotEmpty) _imapHost.text = p.imapHost;
+                          if (p.imapHost.isNotEmpty) {
+                            _imapHost.text = p.imapHost;
+                          }
                           _imapPort.text = p.imapPort.toString();
-                          if (p.smtpHost.isNotEmpty) _smtpHost.text = p.smtpHost;
+                          if (p.smtpHost.isNotEmpty) {
+                            _smtpHost.text = p.smtpHost;
+                          }
                           _smtpPort.text = p.smtpPort.toString();
                         }),
                       ),
@@ -679,7 +690,10 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                 controller: _imapPass,
                 obscureText: true,
                 decoration: InputDecoration(
-                  labelText: s.t('Пароль IMAP (только запись)', 'IMAP password (write-only)'),
+                  labelText: s.t(
+                    'Пароль IMAP (только запись)',
+                    'IMAP password (write-only)',
+                  ),
                   helperText: widget.existing?.hasImapPassword == true
                       ? s.t(
                           'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
@@ -694,7 +708,12 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                   contentPadding: EdgeInsets.zero,
                   value: _clearImapPass,
                   onChanged: (v) => setState(() => _clearImapPass = v ?? false),
-                  title: Text(s.t('Удалить сохранённый пароль IMAP', 'Clear saved IMAP secret')),
+                  title: Text(
+                    s.t(
+                      'Удалить сохранённый пароль IMAP',
+                      'Clear saved IMAP secret',
+                    ),
+                  ),
                 ),
               const SizedBox(height: 10),
               Row(
@@ -728,7 +747,10 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                 controller: _smtpPass,
                 obscureText: true,
                 decoration: InputDecoration(
-                  labelText: s.t('Пароль SMTP (только запись)', 'SMTP password (write-only)'),
+                  labelText: s.t(
+                    'Пароль SMTP (только запись)',
+                    'SMTP password (write-only)',
+                  ),
                   helperText: widget.existing?.hasSmtpPassword == true
                       ? s.t(
                           'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
@@ -743,7 +765,12 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                   contentPadding: EdgeInsets.zero,
                   value: _clearSmtpPass,
                   onChanged: (v) => setState(() => _clearSmtpPass = v ?? false),
-                  title: Text(s.t('Удалить сохранённый пароль SMTP', 'Clear saved SMTP secret')),
+                  title: Text(
+                    s.t(
+                      'Удалить сохранённый пароль SMTP',
+                      'Clear saved SMTP secret',
+                    ),
+                  ),
                 ),
               const SizedBox(height: 10),
               Row(

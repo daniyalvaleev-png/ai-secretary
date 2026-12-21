@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -38,15 +39,6 @@ class _SecretaryAppState extends State<SecretaryApp> {
     _restoreSession();
   }
 
-  Future<UserSettings> _fetchSettingsOrDefault() async {
-    try {
-      return await widget.api.settings();
-    } catch (_) {
-      // Minimal test gateways may not serve /api/settings; keep safe defaults.
-      return UserSettings();
-    }
-  }
-
   Future<void> _restoreSession() async {
     if (mounted) {
       setState(() {
@@ -58,7 +50,8 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final server = prefs.getString(_serverKey);
     if (server != null && server.isNotEmpty) widget.api.baseUrl = server;
 
-    final saved = prefs.getString(_tokenKey);
+    if (kIsWeb) await prefs.remove(_tokenKey);
+    final saved = kIsWeb ? widget.api.token : prefs.getString(_tokenKey);
     String? login;
     String? connectionError;
     var loadedSettings = UserSettings();
@@ -66,17 +59,17 @@ class _SecretaryAppState extends State<SecretaryApp> {
       widget.api.token = saved;
       try {
         login = await widget.api.me(notifyUnauthorized: false);
-        loadedSettings = await _fetchSettingsOrDefault();
+        loadedSettings = await widget.api.settings();
       } on ApiException catch (e) {
         if (e.isUnauthorized) {
+          login = null;
           await prefs.remove(_tokenKey);
           widget.api.token = null;
         } else {
           connectionError = e.message;
         }
       } catch (_) {
-        connectionError =
-            'Сервер временно недоступен (${widget.api.baseUrl})';
+        connectionError = 'Сервер временно недоступен (${widget.api.baseUrl})';
       }
     }
     if (!mounted) return;
@@ -90,20 +83,31 @@ class _SecretaryAppState extends State<SecretaryApp> {
 
   Future<void> _onLoggedIn(String login) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_tokenKey, widget.api.token!);
+    final token = widget.api.token;
+    if (token == null) return;
+    await prefs.remove(_tokenKey);
     await prefs.setString(_serverKey, widget.api.baseUrl);
-    final loadedSettings = await _fetchSettingsOrDefault();
-    if (!mounted) return;
-    setState(() {
-      _login = login;
-      _settings = loadedSettings;
-      _connectionError = null;
-    });
+    if (!kIsWeb) await prefs.setString(_tokenKey, token);
+    try {
+      final loadedSettings = await widget.api.settings();
+      if (!mounted || widget.api.token != token) return;
+      setState(() {
+        _login = login;
+        _settings = loadedSettings;
+        _connectionError = null;
+      });
+    } catch (_) {
+      if (mounted && widget.api.token == token) {
+        setState(() => _connectionError = 'Не удалось загрузить настройки');
+      }
+    }
   }
 
   Future<void> _onTokenUpdated(String newToken) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_tokenKey, newToken);
+    if (!kIsWeb && widget.api.token == newToken) {
+      await prefs.setString(_tokenKey, newToken);
+    }
   }
 
   Future<String?> _logout() async {
@@ -146,6 +150,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
 
   @override
   Widget build(BuildContext context) {
+    final loginAtBuild = _login;
     final Widget home;
     if (_restoring) {
       home = const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -164,7 +169,11 @@ class _SecretaryAppState extends State<SecretaryApp> {
         login: _login!,
         settings: _settings,
         onSettingsChanged: (updated) {
-          if (mounted) setState(() => _settings = updated);
+          if (mounted &&
+              _login == loginAtBuild &&
+              updated.version >= _settings.version) {
+            setState(() => _settings = updated);
+          }
         },
         onLogout: _logout,
         onForceLocalLogout: _forceLocalSignOut,
