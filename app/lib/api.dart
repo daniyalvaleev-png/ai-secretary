@@ -244,7 +244,11 @@ class ApiClient {
   }
 
   Future<String> me({bool notifyUnauthorized = true}) async =>
-      (await _send('GET', '/api/me', notifyUnauthorized: notifyUnauthorized))['login']
+      (await _send(
+            'GET',
+            '/api/me',
+            notifyUnauthorized: notifyUnauthorized,
+          ))['login']
           as String;
 
   /// Отзывает сессию на сервере. Локальный токен очищается ТОЛЬКО если сервер
@@ -313,6 +317,12 @@ class ApiClient {
 
   /// События после [after]. Если новых нет, сервер держит запрос до 25 секунд (long polling).
   /// Без [after] — сразу отвечает номером последнего события: с него и начинаем слушать.
+  bool eventsDurable = false;
+
+  Future<void> ackEvents(int after) async {
+    await _send('POST', '/api/events/ack', body: {'after': after});
+  }
+
   Future<(List<AppEvent>, int, bool)> events({
     int? after,
     CancelToken? cancelToken,
@@ -323,6 +333,7 @@ class ApiClient {
       timeout: after == null ? requestTimeout : longPollTimeout,
       cancelToken: cancelToken,
     );
+    eventsDurable = data['durable'] == true;
     final events = (data['events'] as List)
         .map((e) => AppEvent.fromJson(e as Map<String, dynamic>))
         .toList();

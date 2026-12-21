@@ -113,12 +113,12 @@ func createInitialOwner(login, password string) error {
 // activeSessionWatchers immediately cancels in-flight network operations and event
 // subscriptions when a session or user is revoked in this Core process.
 type activeSessionWatchers struct {
-	mu       sync.Mutex
-	nextID   uint64
-	byHash   map[string]map[uint64]context.CancelFunc
-	byOwner  map[int64]map[uint64]context.CancelFunc
-	ownerOf  map[uint64]int64
-	hashOf   map[uint64]string
+	mu      sync.Mutex
+	nextID  uint64
+	byHash  map[string]map[uint64]context.CancelFunc
+	byOwner map[int64]map[uint64]context.CancelFunc
+	ownerOf map[uint64]int64
+	hashOf  map[uint64]string
 }
 
 var activeSessions = &activeSessionWatchers{
@@ -321,9 +321,11 @@ func userBySession(token string) (User, bool) {
 // middleware has admitted the request. Revocation in this process cancels immediately via
 // activeSessions; out-of-process CLI revocation is observed within 250ms via SQLite polling.
 func sessionOperationContext(parent context.Context, token string, ownerID int64) (context.Context, context.CancelFunc) {
+	return sessionHashOperationContext(parent, db, hashToken(token), ownerID)
+}
+
+func sessionHashOperationContext(parent context.Context, database *sql.DB, tokenHash string, ownerID int64) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
-	database := db
-	tokenHash := hashToken(token)
 	valid := func() bool {
 		var id int64
 		err := database.QueryRowContext(ctx, `SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id

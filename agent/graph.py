@@ -10,9 +10,8 @@ import re
 from datetime import date
 from typing import TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
-from langgraph.graph import END, START, StateGraph
+from ollama import Message
+from local_chat import AIMessage, HumanMessage, SystemMessage, LocalChat
 
 from meeting import (
     Extracted,
@@ -26,7 +25,7 @@ from safety import FENCE_RULE, fence_letter, find_requisites
 
 MAX_ATTEMPTS = 3
 
-llm = ChatOllama(
+llm = LocalChat(
     model=os.getenv("DRAFT_MODEL", "granite4.2:3b"),
     base_url=os.getenv("OLLAMA_URL", "http://localhost:11434"),
     temperature=0.7,
@@ -53,7 +52,7 @@ SYSTEM_PROMPT = (
     + "\n\nВыведи только текст ответа."
 )
 
-def ex(sender: str, subject: str, body: str, calendar: str = "") -> HumanMessage:
+def ex(sender: str, subject: str, body: str, calendar: str = "") -> Message:
     """Пример письма в том же виде, в каком модель видит настоящие: письмо в метках, календарь — после"""
     return HumanMessage(fence_letter(sender, subject, body) + (f"\n\n{calendar}" if calendar else ""))
 
@@ -243,26 +242,6 @@ def check_draft(state: DraftState) -> dict:
     return {"problems": "; ".join(problems)}
 
 
-def route_after_check(state: DraftState) -> str:
-    if state["problems"] and state["attempts"] < MAX_ATTEMPTS:
-        return "write_draft"
-    return END
-
-
-builder = StateGraph(DraftState)
-builder.add_node("extract_meeting", extract_meeting_node)
-builder.add_node("check_calendar", check_calendar_node)
-builder.add_node("write_draft", write_draft)
-builder.add_node("check_draft", check_draft)
-builder.add_edge(START, "extract_meeting")
-builder.add_edge("extract_meeting", "check_calendar")
-builder.add_edge("check_calendar", "write_draft")
-builder.add_edge("write_draft", "check_draft")
-builder.add_conditional_edges("check_draft", route_after_check, ["write_draft", END])
-
-draft_graph = builder.compile()
-
-
 def make_draft(
     sender: str,
     subject: str,
@@ -274,21 +253,27 @@ def make_draft(
     timezone_name: str = "Europe/Moscow",
     language: str = "ru",
 ) -> DraftState:
-    return draft_graph.invoke(
-        {
-            "sender": sender,
-            "subject": subject,
-            "body": body,
-            "draft": "",
-            "problems": "",
-            "attempts": 0,
-            "today": (today or date.today()).isoformat(),
-            "timezone": timezone_name,
-            "language": normalize_language(language),
-            "extracted": None,
-            "meeting": None,
-            "calendar_note": "",
-            "use_calendar": use_calendar,
-            "extract_meetings": extract_meetings,
-        }
-    )
+    state: DraftState = {
+        "sender": sender,
+        "subject": subject,
+        "body": body,
+        "draft": "",
+        "problems": "",
+        "attempts": 0,
+        "today": (today or date.today()).isoformat(),
+        "timezone": timezone_name,
+        "language": normalize_language(language),
+        "extracted": None,
+        "meeting": None,
+        "calendar_note": "",
+        "use_calendar": use_calendar,
+        "extract_meetings": extract_meetings,
+    }
+    state.update(extract_meeting_node(state))
+    state.update(check_calendar_node(state))
+    while state["attempts"] < MAX_ATTEMPTS:
+        state.update(write_draft(state))
+        state.update(check_draft(state))
+        if not state["problems"]:
+            break
+    return state

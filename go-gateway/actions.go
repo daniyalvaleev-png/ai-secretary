@@ -35,12 +35,15 @@ type App struct {
 	Secrets          *secretBox
 	ConnectionTester AccountConnectionTester
 	SyncService      *MailSyncService
-	Calendar       *CalendarClient
-	ScopedCalendar ScopedCalendarService
-	Notify         Notifier
-	Events         *EventHub       // legacy global hub (never wired to HTTP routes)
-	ScopedEvents   *ScopedEventHub // owner-isolated volatile live stream (durable outbox is v0.4.0)
-	Outbox         OutboxWriter    // nil until durable outbox in v0.4.0
+	Analyzer         MailAnalyzer
+	Calendar         *CalendarClient
+	ScopedCalendar   ScopedCalendarService
+	Notify           Notifier
+	Events           *EventHub       // legacy global hub (never wired to HTTP routes)
+	ScopedEvents     *ScopedEventHub // owner-isolated volatile live stream (durable outbox is v0.4.0)
+	Jobs             *jobQueue
+	outboxStore      *durableOutbox
+	Outbox           OutboxWriter // nil until durable outbox in v0.4.0
 
 	operations accountOperationSet
 	wg         sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться

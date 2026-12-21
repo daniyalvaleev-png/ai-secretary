@@ -1058,6 +1058,15 @@ func (api *mailAPI) triggerAccountSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := bearerToken(r)
+	if api.app.Jobs != nil {
+		j, err := api.app.Jobs.enqueue(ctx, durableJob{OwnerID: store.ownerID, AccountID: account.ID, Kind: "sync", Key: newLeaseToken(), Priority: 8, MaxAttempts: 4, SessionHash: hashToken(token), ConfigRevision: account.ConfigRevision})
+		if err != nil {
+			queueError(w, err)
+			return
+		}
+		writeJSON(w, 202, j)
+		return
+	}
 	opCtx, cancelSession := sessionOperationContext(ctx, token, store.ownerID)
 	defer cancelSession()
 	if opCtx.Err() != nil {

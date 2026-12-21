@@ -40,7 +40,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
   Timer? _timer;
   Timer? _reloadSoon;
 
-  late final _live = LiveUpdates(widget.api);
+  late final _live = LiveUpdates(widget.api, login: widget.login);
   StreamSubscription<AppEvent>? _events;
   late final AppLifecycleListener _lifecycle;
   bool _foreground = true; // приложение на экране, а не свёрнуто

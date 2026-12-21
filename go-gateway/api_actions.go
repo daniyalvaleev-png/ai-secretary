@@ -162,7 +162,11 @@ func changeMessageStatus(to string, from ...string) messageAction {
 }
 
 func deleteMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
-	_, err := store.update(r.Context(), message.ID, 0, "deleted_at=unixepoch()", nil,
+	if message.CalendarStatus == "adding" {
+		writeActionError(w, errAccountConflict)
+		return
+	}
+	_, err := store.update(r.Context(), message.ID, message.Revision, "deleted_at=unixepoch()", nil,
 		"pending", "confirmed", "rejected", "done", "drafting", "draft_ready", "draft_failed", "approved", "skipped", "sent", "spam")
 	if err != nil {
 		writeActionError(w, err)
@@ -216,6 +220,15 @@ func (api *mailAPI) draft(from ...string) messageAction {
 	return func(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
 		if api.app.AgentURL == "" || api.app.AgentKey == "" {
 			writeActionError(w, ErrNotConfigured{"изолированный агент черновиков"})
+			return
+		}
+		if api.app.Jobs != nil {
+			claimed, err := api.app.Jobs.claimMessage(r.Context(), message, store.ownerID, "draft", hashToken(bearerToken(r)), 0, from...)
+			if err != nil {
+				queueError(w, err)
+				return
+			}
+			writeJSON(w, 202, claimed)
 			return
 		}
 		settings, err := store.getSettings(r.Context())
@@ -421,6 +434,19 @@ func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore
 	}
 	if _, err = mail.ParseAddress(account.Sender); err != nil {
 		writeActionError(w, ErrNotConfigured{"адрес отправителя почтового аккаунта"})
+		return
+	}
+	if api.app.Jobs != nil {
+		// The transaction rechecks the account revision; release the in-memory gate
+		// before the worker can claim the new job.
+		release()
+		handedOff = true
+		claimed, err := api.app.Jobs.claimMessage(r.Context(), m, store.ownerID, "send", hashToken(token), account.ConfigRevision, "draft_ready")
+		if err != nil {
+			queueError(w, err)
+			return
+		}
+		writeJSON(w, 202, claimed)
 		return
 	}
 	claimed, err := store.update(r.Context(), m.ID, m.Revision, "status='sending'", nil, "draft_ready")

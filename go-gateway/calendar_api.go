@@ -345,7 +345,7 @@ func (api *mailAPI) createCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	created, err := svc.CreateScopedEvent(opCtx, caller, calendarCreateParams{
+	params := calendarCreateParams{
 		Title:            input.Title,
 		Start:            input.Start,
 		End:              input.End,
@@ -357,7 +357,15 @@ func (api *mailAPI) createCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		Timezone:         tz,
 		IdempotencyKey:   idemKey,
 		RejectOnConflict: !input.AllowConflicts,
-	})
+	}
+	if api.app.Jobs != nil {
+		result, ok := api.queueCalendar(w, r, caller, "calendar_create", queuedCalendar{Create: params})
+		if ok {
+			writeJSON(w, http.StatusCreated, result)
+		}
+		return
+	}
+	created, err := svc.CreateScopedEvent(opCtx, caller, params)
 	if err != nil {
 		writeCalendarError(w, settings.Language, err)
 		return
@@ -423,7 +431,7 @@ func (api *mailAPI) updateCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	updated, err := svc.UpdateScopedEvent(opCtx, caller, id, calendarUpdateParams{
+	params := calendarUpdateParams{
 		Title:            input.Title,
 		Start:            input.Start,
 		End:              input.End,
@@ -432,7 +440,15 @@ func (api *mailAPI) updateCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		Timezone:         input.Timezone,
 		ExpectedRevision: input.ExpectedRevision,
 		RejectOnConflict: !input.AllowConflicts,
-	})
+	}
+	if api.app.Jobs != nil {
+		result, ok := api.queueCalendar(w, r, caller, "calendar_update", queuedCalendar{ID: id, Update: params})
+		if ok {
+			writeJSON(w, http.StatusOK, result)
+		}
+		return
+	}
+	updated, err := svc.UpdateScopedEvent(opCtx, caller, id, params)
 	if err != nil {
 		writeCalendarError(w, settings.Language, err)
 		return
@@ -476,6 +492,13 @@ func (api *mailAPI) deleteCalendarEvent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if api.app.Jobs != nil {
+		_, ok := api.queueCalendar(w, r, caller, "calendar_delete", queuedCalendar{ID: id})
+		if ok {
+			w.WriteHeader(http.StatusNoContent)
+		}
+		return
+	}
 	if err := svc.DeleteScopedEvent(opCtx, caller, id); err != nil {
 		writeCalendarError(w, settings.Language, err)
 		return
@@ -675,7 +698,21 @@ func (api *mailAPI) addMessageToCalendar(w http.ResponseWriter, r *http.Request,
 	// Atomically claim the email->calendar link before contacting calendar-mcp so concurrent
 	// or repeated requests can never create duplicate events.
 	idemKey := fmt.Sprintf("owner:%d:message:%d", store.ownerID, message.ID)
-	claimErrCode, err := claimMessageCalendarLink(r.Context(), store.db, store.ownerID, message.ID, idemKey, title, effectiveTZ)
+	var queued durableJob
+	var onClaim []func(*sql.Tx) error
+	if api.app.Jobs != nil {
+		p := queuedCalendar{Timezone: settings.Timezone, Language: settings.Language, Create: calendarCreateParams{Title: title, Start: start, End: end, DurationMinutes: input.DurationMinutes, Description: desc, Source: "email", SourceRef: fmt.Sprintf("message:%d", message.ID), Timezone: effectiveTZ, IdempotencyKey: idemKey, RejectOnConflict: !input.AllowConflicts}}
+		onClaim = append(onClaim, func(tx *sql.Tx) error {
+			var revision int64
+			if err := tx.QueryRowContext(r.Context(), "SELECT revision FROM messages WHERE owner_id=? AND id=?", store.ownerID, message.ID).Scan(&revision); err != nil {
+				return err
+			}
+			var err error
+			queued, err = api.app.Jobs.enqueueTx(r.Context(), tx, durableJob{OwnerID: store.ownerID, AccountID: message.AccountID, MessageID: message.ID, Kind: "calendar_message", Key: jobKey(message.ID, revision), Priority: 10, MaxAttempts: 3, SessionHash: hashToken(bearerToken(r)), Revision: revision, Payload: encodeCalendar(p)})
+			return err
+		})
+	}
+	claimErrCode, err := claimMessageCalendarLink(r.Context(), store.db, store.ownerID, message.ID, idemKey, title, effectiveTZ, onClaim...)
 	if err != nil {
 		if claimErrCode != "" {
 			writeJSON(w, http.StatusConflict, map[string]any{
@@ -684,7 +721,20 @@ func (api *mailAPI) addMessageToCalendar(w http.ResponseWriter, r *http.Request,
 			})
 			return
 		}
-		writeActionError(w, err)
+		queueError(w, err)
+		return
+	}
+	if api.app.Jobs != nil {
+		created, ok := api.waitCalendarJob(w, r, queued, settings.Language)
+		if !ok {
+			return
+		}
+		updatedMsg, err := store.get(r.Context(), message.ID)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"event": created.Event, "conflicts": created.Conflicts, "message": updatedMsg, "uid": updatedMsg.ID, "id": updatedMsg.ID})
 		return
 	}
 
@@ -760,7 +810,7 @@ func localizedCalendarAddedText(lang string) string {
 	return "Добавлено в календарь"
 }
 
-func claimMessageCalendarLink(ctx context.Context, database *sql.DB, ownerID, messageID int64, idemKey, title, tz string) (string, error) {
+func claimMessageCalendarLink(ctx context.Context, database *sql.DB, ownerID, messageID int64, idemKey, title, tz string, onClaim ...func(*sql.Tx) error) (string, error) {
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -818,6 +868,11 @@ func claimMessageCalendarLink(ctx context.Context, database *sql.DB, ownerID, me
 		return "", err
 	}
 
+	for _, apply := range onClaim {
+		if err = apply(tx); err != nil {
+			return "", err
+		}
+	}
 	return "", tx.Commit()
 }
 

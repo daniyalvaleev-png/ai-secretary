@@ -2,7 +2,7 @@ FROM python:3.13.0-slim-bookworm
 WORKDIR /app
 COPY agent/requirements.lock.txt ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt
-COPY agent/server.py agent/graph.py agent/meeting.py agent/safety.py ./
+COPY agent/server.py agent/graph.py agent/meeting.py agent/safety.py agent/local_chat.py ./
 USER 10001:10001
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 CMD ["python","-m","uvicorn","server:app","--host","0.0.0.0","--port","8090","--timeout-graceful-shutdown","25"]

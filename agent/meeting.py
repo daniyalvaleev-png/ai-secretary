@@ -13,9 +13,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_ollama import ChatOllama
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from local_chat import HumanMessage, SystemMessage, LocalChat
 
 from safety import FENCE_RULE, fence_letter
 
@@ -146,7 +146,7 @@ MEETING_SCHEMA = {
     "required": ["есть_встреча", "дата", "время", "длительность_минут", "название"],
 }
 
-extractor = ChatOllama(
+extractor = LocalChat(
     model=os.getenv("DRAFT_MODEL", "granite4.2:3b"),
     base_url=os.getenv("OLLAMA_URL", "http://localhost:11434"),
     temperature=0,
@@ -200,7 +200,7 @@ def extract_meeting(sender: str, subject: str, body: str, today: date, language:
     try:
         raw = json.loads(resp.content)
     except json.JSONDecodeError:
-        log.warning("⚠️ Модель вернула кривой JSON встречи: %r", resp.content)
+        log.warning("Модель вернула некорректный JSON встречи")
         return None
 
     return validate(raw, today, f"{subject} {body}")
@@ -315,16 +315,16 @@ def call_calendar(tool: str, args: dict) -> dict:
     """Синхронная обёртка: граф у нас синхронный, а MCP-клиент асинхронный."""
 
     async def run():
-        client = MultiServerMCPClient({
-            "calendar": {
-                "transport": "streamable_http",
-                "url": os.getenv("CALENDAR_URL", "http://127.0.0.1:8095/mcp"),
-                "headers": {"Authorization": "Bearer " + os.environ["CALENDAR_API_KEY"]},
-            }
-        })
-        tools = {t.name: t for t in await client.get_tools()}
-        result = await tools[tool].ainvoke(args)
-        return json.loads(result[0]["text"])
+        async with streamablehttp_client(
+            os.getenv("CALENDAR_URL", "http://127.0.0.1:8095/mcp"),
+            headers={"Authorization": "Bearer " + os.environ["CALENDAR_API_KEY"]},
+        ) as (read, write, _):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                result = await client.call_tool(tool, args)
+                if result.isError:
+                    raise RuntimeError("calendar tool failed")
+                return json.loads(result.content[0].text)
 
     return asyncio.run(run())
 

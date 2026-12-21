@@ -133,6 +133,9 @@ func run() error {
 	if !confirmedOwner(ctx) {
 		return errors.New("OWNER_LOGIN does not match an existing user; service will not assign existing data")
 	}
+	if os.Getenv("MULTI_USER_ENABLED") == "1" {
+		ownerLogin = ""
+	}
 	if err := recoverScopedMail(ctx, db, ownerLogin); err != nil {
 		return err
 	}
@@ -150,6 +153,12 @@ func run() error {
 		Secrets:        secrets,
 		ScopedEvents:   NewScopedEventHub(200, DefaultResourceOwnerVerifier(db)),
 	}
+	app.Analyzer = func(ctx context.Context, from, subject, body string) (EmailDecision, error) {
+		return analyzeEmailContext(ctx, cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
+	}
+	app.Jobs = newJobQueue(db)
+	app.outboxStore = &durableOutbox{db: db}
+	app.Outbox = app.outboxStore
 	if calURL, calKey := strings.TrimSpace(os.Getenv("CALENDAR_URL")), strings.TrimSpace(os.Getenv("CALENDAR_API_KEY")); calURL != "" && calKey != "" {
 		app.Calendar = &CalendarClient{URL: calURL, APIKey: calKey}
 		app.ScopedCalendar = app.Calendar
@@ -158,14 +167,11 @@ func run() error {
 	// Scoped multi-account external transports remain off by default until explicitly opted in.
 	if os.Getenv("MAIL_SYNC_ENABLED") == "1" {
 		dialer := newSafeMailDialer(10 * time.Second)
-		analyzer := func(ctx context.Context, from, subject, body string) (EmailDecision, error) {
-			return analyzeEmailContext(ctx, cfg.OllamaURL, cfg.OllamaModel, from, subject, body)
-		}
-		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, analyzer)
-		app.SyncService.events = app.ScopedEvents
+		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, app.Analyzer)
+		app.SyncService.durable = true
 		app.ConnectionTester = newRealConnectionTester()
 		state.set("imap", "enabled")
-		startScopedSyncLoop(ctx, app, cfg.Interval)
+
 	}
 	if os.Getenv("MAIL_SEND_ENABLED") == "1" {
 		dialer := newSafeMailDialer(10 * time.Second)
@@ -179,6 +185,7 @@ func run() error {
 		state.set("smtp", "enabled")
 	}
 
+	app.startDurableWorkers(ctx)
 	srv := &http.Server{Handler: operationalHandler(app, state, cfg), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	serveErr := make(chan error, 1)

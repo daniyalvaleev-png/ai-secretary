@@ -54,6 +54,9 @@ func validateServiceConfig(cfg Config, addr string) error {
 
 func confirmedOwner(ctx context.Context) bool {
 	var id int64
+	if ownerLogin == "" && os.Getenv("MULTI_USER_ENABLED") == "1" {
+		return db != nil && db.QueryRowContext(ctx, "SELECT id FROM users LIMIT 1").Scan(&id) == nil
+	}
 	return db != nil && db.QueryRowContext(ctx, "SELECT id FROM users WHERE login = ?", ownerLogin).Scan(&id) == nil
 }
 
@@ -135,6 +138,9 @@ func (s *integrationState) diagnose(w http.ResponseWriter, r *http.Request, app 
 	}
 	if app.ScopedEvents != nil {
 		states["events"] = "volatile"
+		if app.outboxStore != nil {
+			states["events"] = "durable"
+		}
 	} else {
 		states["events"] = "disabled"
 	}

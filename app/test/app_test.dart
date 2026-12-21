@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:secretary_app/api.dart';
 import 'package:secretary_app/main.dart';
+import 'package:secretary_app/live.dart';
 import 'package:secretary_app/ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -592,25 +593,28 @@ void main() {
     expect(gw.loggedOutOnServer, isTrue);
   });
 
-  test('таймаут HTTP-запроса классифицируется как временный сетевой сбой', () async {
-    final stalled = MockClient((_) => Completer<http.Response>().future);
-    final api = ApiClient(
-      httpClient: stalled,
-      baseUrl: 'http://gw',
-      requestTimeout: const Duration(milliseconds: 50),
-    )..token = 'tok';
+  test(
+    'таймаут HTTP-запроса классифицируется как временный сетевой сбой',
+    () async {
+      final stalled = MockClient((_) => Completer<http.Response>().future);
+      final api = ApiClient(
+        httpClient: stalled,
+        baseUrl: 'http://gw',
+        requestTimeout: const Duration(milliseconds: 50),
+      )..token = 'tok';
 
-    await expectLater(
-      api.me(),
-      throwsA(
-        isA<ApiException>()
-            .having((e) => e.kind, 'kind', ApiErrorKind.timeout)
-            .having((e) => e.isTransientNetwork, 'isTransientNetwork', isTrue)
-            .having((e) => e.isUnauthorized, 'isUnauthorized', isFalse),
-      ),
-    );
-    expect(api.token, 'tok');
-  });
+      await expectLater(
+        api.me(),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.kind, 'kind', ApiErrorKind.timeout)
+              .having((e) => e.isTransientNetwork, 'isTransientNetwork', isTrue)
+              .having((e) => e.isUnauthorized, 'isUnauthorized', isFalse),
+        ),
+      );
+      expect(api.token, 'tok');
+    },
+  );
 
   testWidgets('ошибка добавления в календарь не показывает ложный успех', (
     tester,
@@ -828,4 +832,51 @@ void main() {
       expect(find.text('Встреча Алисы'), findsNothing);
     },
   );
+  test('durable cursor resumes per owner and acknowledges events', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({
+      'events_cursor|http://gw|alice': 1,
+      'events_cursor|http://gw|bob': 99,
+    });
+    final cursors = <String?>[];
+    final acks = <int>[];
+    final acknowledged = Completer<void>();
+    final mock = MockClient((req) async {
+      if (req.url.path == '/api/events/ack') {
+        acks.add(jsonDecode(req.body)['after'] as int);
+        if (!acknowledged.isCompleted) acknowledged.complete();
+        return http.Response('', 204);
+      }
+      final after = req.url.queryParameters['after'];
+      cursors.add(after);
+      final events = after == '1'
+          ? [
+              {'id': 2, 'uid': 7, 'type': 'message.received'},
+              {'id': 3, 'uid': 7, 'type': 'message.draft_ready'},
+            ]
+          : [];
+      return http.Response(
+        jsonEncode({'events': events, 'last_id': 3, 'durable': true}),
+        200,
+      );
+    });
+    final api = ApiClient(httpClient: mock, baseUrl: 'http://gw');
+    final live = LiveUpdates(api, login: 'alice');
+    final seen = <int>[];
+    final sub = live.stream.listen((e) => seen.add(e.id));
+    live.start();
+    try {
+      await acknowledged.future.timeout(const Duration(seconds: 4));
+      expect(cursors, contains('1'));
+      expect(seen, [2, 3]);
+      expect(acks, [3]);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt('events_cursor|http://gw|alice'), 3);
+      expect(prefs.getInt('events_cursor|http://gw|bob'), 99);
+    } finally {
+      live.stop();
+      await sub.cancel();
+      live.dispose();
+    }
+  });
 }

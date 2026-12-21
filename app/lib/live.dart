@@ -3,12 +3,18 @@ import 'dart:async';
 import 'api.dart';
 import 'models.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
 /// Слушает ленту событий шлюза и раздаёт их экранам через [stream].
 ///
 /// Цикл такой: «что нового после N?» → сервер отвечает сразу или через ≤25 секунд →
 /// раздаём события → спрашиваем снова. Если шлюз недоступен — пробуем раз в 5 секунд.
 class LiveUpdates {
-  LiveUpdates(this.api);
+  LiveUpdates(this.api, {this.login});
+
+  final String? login;
+  int? _ackPending;
+  String get _cursorKey => "events_cursor|${api.baseUrl}|$login";
 
   final ApiClient api;
   final _controller = StreamController<AppEvent>.broadcast();
@@ -56,7 +62,11 @@ class LiveUpdates {
         if (_last == null) {
           // Старые события не нужны — начинаем с текущего момента
           final (_, last, _) = await api.events(cancelToken: cancel);
-          _last = last;
+          if (!_running) break;
+          final prefs = await SharedPreferences.getInstance();
+          _last = api.eventsDurable && login != null
+              ? prefs.getInt(_cursorKey) ?? last
+              : last;
           continue;
         }
 
@@ -70,9 +80,27 @@ class LiveUpdates {
           // Нумерация пошла сначала или буфер переполнился — перечитаем снимок
           _controller.add(AppEvent.resync());
         }
+        final previous = _last!;
         _last = last;
         for (final e in events) {
-          _controller.add(e);
+          if (resyncRequired || last < previous || e.id > previous) {
+            _controller.add(e);
+          }
+        }
+        if (api.eventsDurable && login != null) {
+          final prefs = await SharedPreferences.getInstance();
+          if (!_running) break;
+          await prefs.setInt(_cursorKey, last);
+          if (events.isNotEmpty) _ackPending = last;
+          final ack = _ackPending;
+          if (ack != null && _running) {
+            try {
+              await api.ackEvents(ack);
+              _ackPending = null;
+            } on ApiException catch (e) {
+              if (e.isUnauthorized) rethrow;
+            }
+          }
         }
         // Пустой ответ пришёл — небольшая пауза, чтобы не долбить сервер,
         // если он вдруг отвечает сразу, а не ждёт

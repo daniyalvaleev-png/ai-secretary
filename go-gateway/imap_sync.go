@@ -55,6 +55,7 @@ type MailSyncService struct {
 	fetcher  MailboxFetcher
 	analyzer MailAnalyzer
 	events   *ScopedEventHub
+	durable  bool
 	guardCfg GuardConfig
 	now      func() time.Time
 
@@ -163,7 +164,7 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 		return err
 	}
 	defer func() {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !s.durable {
 			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _ = s.db.ExecContext(cleanup, `UPDATE mail_account_sync_state SET status='idle'
@@ -205,7 +206,7 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	}
 
 	// Ensure epoch exists even if batch is empty, and track highest UID observed in this epoch.
-	if _, err = s.db.ExecContext(ctx, `INSERT INTO mailbox_epochs(owner_id,account_id,folder,uidvalidity)
+	if _, err = fencedSyncExec(ctx, s.db, `INSERT INTO mailbox_epochs(owner_id,account_id,folder,uidvalidity)
 		VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder,uidvalidity) DO NOTHING`,
 		ownerID, accountID, folder, mbox.UIDValidity); err != nil {
 		s.recordSyncError(ctx, ownerID, accountID, folder, err)
@@ -236,7 +237,7 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 
 	// Run AI analysis ONLY AFTER all messages are durably persisted in SQLite.
 	settings, settingsErr := store.getSettings(ctx)
-	if settingsErr == nil && settings.AI.AutoAnalyze && s.analyzer != nil {
+	if !s.durable && settingsErr == nil && settings.AI.AutoAnalyze && s.analyzer != nil {
 		s.analyzePendingMessages(ctx, ownerID, accountID, account.MaxPerSync)
 	}
 
@@ -276,6 +277,9 @@ func (s *MailSyncService) persistFetchedMessage(
 		return err
 	}
 	defer tx.Rollback()
+	if err = verifyJobLease(ctx, tx); err != nil {
+		return err
+	}
 
 	if _, err = tx.ExecContext(ctx, `INSERT INTO mailbox_epochs(owner_id,account_id,folder,uidvalidity)
 		VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder,uidvalidity) DO NOTHING`,
@@ -406,7 +410,7 @@ func (s *MailSyncService) analyzePendingMessages(ctx context.Context, ownerID, a
 }
 
 func (s *MailSyncService) markSyncing(ctx context.Context, ownerID, accountID int64, folder string, nowUnix int64) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO mail_account_sync_state(owner_id,account_id,folder,status,last_attempt_at)
+	_, err := fencedSyncExec(ctx, s.db, `INSERT INTO mail_account_sync_state(owner_id,account_id,folder,status,last_attempt_at)
 		VALUES(?,?,?,'syncing',?)
 		ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET
 			status='syncing', last_attempt_at=excluded.last_attempt_at`,
@@ -417,7 +421,7 @@ func (s *MailSyncService) markSyncing(ctx context.Context, ownerID, accountID in
 func (s *MailSyncService) recordSyncError(ctx context.Context, ownerID, accountID int64, folder string, syncErr error) {
 	code, msg := classifySafeMailError(syncErr)
 	nowUnix := s.now().Unix()
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO mail_account_sync_state(
+	_, _ = fencedSyncExec(ctx, s.db, `INSERT INTO mail_account_sync_state(
 		owner_id,account_id,folder,status,last_attempt_at,last_error_code,last_error,consecutive_errors)
 		VALUES(?,?,?,'error',?,?,?,1)
 		ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET
@@ -438,7 +442,7 @@ func (s *MailSyncService) recordSyncSuccess(ctx context.Context, ownerID, accoun
 		FROM messages WHERE owner_id=? AND account_id=? AND folder=? AND deleted_at IS NULL`,
 		ownerID, accountID, folder).Scan(&syncedCount, &pendingAI)
 
-	_, err := s.db.ExecContext(ctx, `INSERT INTO mail_account_sync_state(
+	_, err := fencedSyncExec(ctx, s.db, `INSERT INTO mail_account_sync_state(
 		owner_id,account_id,folder,last_uidvalidity,last_uid,status,
 		last_attempt_at,last_success_at,last_error_code,last_error,consecutive_errors,
 		synced_messages,pending_ai)

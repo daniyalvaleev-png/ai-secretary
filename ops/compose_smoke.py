@@ -58,7 +58,7 @@ def smoke(project_prefix, with_ollama):
             token = auth["token"]
             states = request(base, "/api/status")[1]
             assert states["agent"] == "ok" and states["calendar"] == "ok", states
-            assert states["events"] == "volatile", states
+            assert states["events"] == "durable", states
             assert all(states[name] == "blocked" for name in ("imap", "smtp", "gmail", "telegram"))
             # Test-only input into both volumes from one helper in the same Linux engine.
             fixture = (
@@ -114,7 +114,7 @@ def smoke(project_prefix, with_ollama):
             code, cal_after = request(base, "/api/calendar?from=2026-10-28&to=2026-10-29", token)
             assert code == 200 and len(cal_after["events"]) == 1 and cal_after["events"][0]["title"] == "Compose Owned Event"
             code, ev_after = request(base, "/api/events", token)
-            assert code == 200 and ev_after["durable"] is False and ev_after["schema_version"] == 1
+            assert code == 200 and ev_after["durable"] is True and ev_after["schema_version"] == 1
             calendar_check = ("import sqlite3; c=sqlite3.connect('/source/calendar/calendar.db'); "
                               "assert c.execute(\"SELECT title, owner_id FROM events WHERE id='compose-fixture'\").fetchone() == ('Compose event', None)")
             run("--profile", "tools", "run", "--rm", "-T", "--entrypoint", "python", "snapshot", "-c", calendar_check)

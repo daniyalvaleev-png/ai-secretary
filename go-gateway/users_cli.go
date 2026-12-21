@@ -36,7 +36,7 @@ func runUserCommand(cmd string, args []string) error {
 
 	if cmd == "create-user" {
 		var count int
-		if err := db.QueryRow("SELECT (SELECT count(*) FROM users)+(SELECT count(*) FROM emails)+(SELECT count(*) FROM processed_uids)").Scan(&count); err != nil || count != 0 {
+		if err := db.QueryRow("SELECT (SELECT count(*) FROM users)+(SELECT count(*) FROM emails)+(SELECT count(*) FROM processed_uids)").Scan(&count); err != nil || (count != 0 && !(os.Getenv("MULTI_USER_ENABLED") == "1" && countUsers() > 0)) {
 			return fmt.Errorf("owner can only be created on an empty gateway database")
 		}
 		if os.Getenv("CALENDAR_BACKEND") == "google" {
@@ -50,7 +50,13 @@ func runUserCommand(cmd string, args []string) error {
 
 	switch cmd {
 	case "create-user":
-		if err := createInitialOwner(login, password); err != nil {
+		var err error
+		if os.Getenv("MULTI_USER_ENABLED") == "1" && countUsers() > 0 {
+			err = createUser(login, password)
+		} else {
+			err = createInitialOwner(login, password)
+		}
+		if err != nil {
 			return err
 		}
 		fmt.Printf("✅ Пользователь %s создан. Вход: POST /api/login\n", strings.ToLower(login))

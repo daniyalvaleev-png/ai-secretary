@@ -200,7 +200,7 @@ func (h *ScopedEventHub) Wait(ctx context.Context, ownerID, after int64, timeout
 }
 
 func (api *mailAPI) publishScopedEvent(ctx context.Context, ev ScopedEvent) {
-	if api == nil || api.app == nil || api.app.ScopedEvents == nil {
+	if api == nil || api.app == nil || api.app.ScopedEvents == nil || api.app.outboxStore != nil {
 		return
 	}
 	_, _ = api.app.ScopedEvents.Publish(ctx, ev)
@@ -208,6 +208,10 @@ func (api *mailAPI) publishScopedEvent(ctx context.Context, ev ScopedEvent) {
 
 func handleScopedEvents(app *App, streams *streamLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if app != nil && app.outboxStore != nil {
+			app.outboxStore.handle(w, r, streams)
+			return
+		}
 		if app == nil || app.ScopedEvents == nil {
 			unavailableScopedIntegration(w, r)
 			return

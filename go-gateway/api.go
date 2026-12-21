@@ -71,6 +71,14 @@ func newAPIHandler(corsOrigins []string, app *App) http.Handler {
 	mux.Handle("POST /api/calendar/conflicts", requireSession(mail.checkCalendarConflicts))
 	mux.Handle("GET /api/calendar/free-slots", requireSession(mail.findCalendarFreeSlots))
 	mux.Handle("GET /api/events", requireSession(handleScopedEvents(app, streams)))
+	if app.Jobs != nil {
+		mux.Handle("GET /api/jobs", requireSession(app.Jobs.monitor))
+		mux.Handle("GET /api/jobs/{id}", requireSession(app.Jobs.handleJob))
+		mux.Handle("GET /api/jobs/workers", requireSession(app.Jobs.handleWorkers))
+		mux.Handle("POST /api/jobs/{id}/cancel", requireSession(app.Jobs.handleCancel))
+		mux.Handle("POST /api/events/ack", requireSession(app.outboxStore.handleAck))
+		mux.Handle("GET /api/events/deliveries", requireSession(app.outboxStore.handleDeliveries))
+	}
 
 	// Снаружи внутрь: CORS (в том числе на ответ 429 — чтобы браузер его прочитал) → заголовки → лимит → маршруты
 	limiter := newRateLimiter(getenvInt("API_RATE_PER_MIN", 300))

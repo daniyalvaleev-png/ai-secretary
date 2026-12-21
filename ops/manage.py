@@ -75,7 +75,7 @@ def instance_env(args, stopped):
 
 
 def venv_python():
-    return ROOT / ".local" / "venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+    return ROOT / ".local" / "venv-v040" / ("Scripts/python.exe" if WINDOWS else "bin/python")
 
 
 def binaries(instance):
@@ -234,7 +234,10 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("doctor", "setup", "build", "build-web", "start", "stop", "status", "supervise", "owner", "reset-password"):
         commands.add_parser(name)
+    commands.add_parser("add-user").add_argument("login")
     commands.add_parser("test").add_argument("--race", action="store_true")
+    durable = commands.add_parser("verify-durable")
+    durable.add_argument("--full", action="store_true")
     verify = commands.add_parser("verify-isolation")
     verify.add_argument("--race", action="store_true")
     verify.add_argument("--docker", action="store_true")
@@ -273,7 +276,7 @@ def main():
         run([str(venv_python()), "-m", "pip", "install", "--require-hashes",
              "-r", str(ROOT / "agent/requirements.lock.txt")])
         run([str(venv_python()), "-m", "pip", "check"])
-    elif action in {"start", "build", "owner", "reset-password"}:
+    elif action in {"start", "build", "owner", "reset-password", "add-user"}:
         if (args.instance / "supervisor.pid").exists():
             raise ValueError("Stop the native instance first")
         for label in MODULES:
@@ -287,7 +290,11 @@ def main():
             env = instance_env(args, args.instance / "stop")
             if action == "owner" and (args.instance / "calendar/calendar.db").exists():
                 raise ValueError("Refusing to register an owner for an existing calendar dataset")
-            cmd = "create-user" if action == "owner" else action
+            if action == "add-user":
+                if env.get("MULTI_USER_ENABLED") != "1" or not (args.instance / "core/secretary.db").is_file():
+                    raise ValueError("add-user requires MULTI_USER_ENABLED=1 and an initialized instance")
+                env["OWNER_LOGIN"] = args.login.strip().lower()
+            cmd = "create-user" if action in {"owner", "add-user"} else action
             run([str(binaries(args.instance)["core"]), cmd, env["OWNER_LOGIN"]],
                 args.instance / "core", env=env)
     elif action == "build-web":
@@ -321,6 +328,9 @@ def main():
                  args.snapshot / "calendar/calendar.db", args.instance)
     elif action == "test":
         test(args)
+    elif action == "verify-durable":
+        import verify_durable
+        verify_durable.verify(args.full)
     elif action == "verify-isolation":
         import verify_isolation
         if args.full:

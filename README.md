@@ -1,6 +1,8 @@
 # ИИ-секретарь
 
-Закрытая локальная установка для одного подтверждённого владельца. Flutter Web работает с Go API, FastAPI/LangGraph, изолированным Calendar MCP и локальной Ollama. В v0.3.4 добавлены owner-scoped изоляция Calendar MCP (схема v2) и операторский `adopt-legacy`, подписанная межсервисная авторизация `AISec-Service-V1` с защитой от повтора и ограничением полномочий, календарные API Core (схема v7) со связью писем и проверкой конфликтов/DST, фактическое применение IANA `timezone` и `language`, изолированная volatile-лента событий с мгновенным отзывом при logout и усиление сессий в Core и Flutter. Внешние почтовые транспорты, внешние календари, Telegram и долговечный outbox остаются выключенными по умолчанию. [Выпуск v0.3.4](docs/RELEASE_V0.3.4.md) · [Проверка v0.3.3](docs/REVIEW_V0.3.3.md) · [Выпуск v0.3.3](docs/RELEASE_V0.3.3.md) · [Переход на v0.3.2](docs/RELEASE_V0.3.2.md) · [Миграции v0.3.1](docs/RELEASE_V0.3.1.md).
+AI Secretary использует Core Go, SQLite, изолированный Calendar MCP, Agent FastAPI с локальной Ollama и Flutter. В v0.4.0 сообщения, анализ, черновики, отправка и календарные изменения обрабатываются долговечной очередью SQLite; клиент получает owner-scoped события из transactional outbox с курсором и ACK. Закрытый однопользовательский режим сохранён по умолчанию, для явного multi-user mode предусмотрен MULTI_USER_ENABLED=1. Внешние почтовые транспорты, внешние календари и Telegram остаются выключенными по умолчанию.
+
+[Выпуск v0.4.0](docs/RELEASE_V0.4.0.md) · [Архитектура очередей](docs/ARCHITECTURE_DURABLE_JOBS.md) · [Эксплуатация](docs/OPERATIONS_QUEUE.md) · [Выпуск v0.3.5](docs/RELEASE_V0.3.5.md) · [Проверка v0.3.4](docs/REVIEW_V0.3.4.md).
 
 ## Запуск на Windows
 

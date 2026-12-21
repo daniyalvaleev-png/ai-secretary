@@ -48,16 +48,17 @@ func recoverScopedMail(ctx context.Context, db *sql.DB, ownerLogin string) error
 		if _, err := tx.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
 			ELSE 'send_unknown' END, revision=revision+1
 			WHERE owner_id=(SELECT id FROM users WHERE login=?)
-			  AND deleted_at IS NULL AND status IN ('drafting','sending')`, ownerLogin); err != nil {
+			  AND deleted_at IS NULL AND status IN ('drafting','sending')
+			  AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=messages.owner_id AND j.message_id=messages.id AND j.kind IN ('draft','send') AND j.status IN ('pending','retrying','running'))`, ownerLogin); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
 			WHERE owner_id=(SELECT id FROM users WHERE login=?)
-			  AND deleted_at IS NULL AND calendar_status='adding'`, ownerLogin); err != nil {
+			  AND deleted_at IS NULL AND calendar_status='adding' AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=messages.owner_id AND j.message_id=messages.id AND j.kind='calendar_message' AND j.status IN ('pending','retrying','running'))`, ownerLogin); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
-			WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='adding'`, ownerLogin); err != nil {
+			WHERE owner_id=(SELECT id FROM users WHERE login=?) AND status='adding' AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=message_calendar_links.owner_id AND j.message_id=message_calendar_links.message_id AND j.kind='calendar_message' AND j.status IN ('pending','retrying','running'))`, ownerLogin); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET status='idle'
@@ -67,15 +68,16 @@ func recoverScopedMail(ctx context.Context, db *sql.DB, ownerLogin string) error
 	} else {
 		if _, err := tx.ExecContext(ctx, `UPDATE messages SET status=CASE status WHEN 'drafting' THEN 'draft_failed'
 			ELSE 'send_unknown' END, revision=revision+1
-			WHERE deleted_at IS NULL AND status IN ('drafting','sending')`); err != nil {
+			WHERE deleted_at IS NULL AND status IN ('drafting','sending')
+			  AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=messages.owner_id AND j.message_id=messages.id AND j.kind IN ('draft','send') AND j.status IN ('pending','retrying','running'))`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE messages SET calendar_status='unknown', revision=revision+1
-			WHERE deleted_at IS NULL AND calendar_status='adding'`); err != nil {
+			WHERE deleted_at IS NULL AND calendar_status='adding' AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=messages.owner_id AND j.message_id=messages.id AND j.kind='calendar_message' AND j.status IN ('pending','retrying','running'))`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE message_calendar_links SET status='unknown', updated_at=unixepoch()
-			WHERE status='adding'`); err != nil {
+			WHERE status='adding' AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=message_calendar_links.owner_id AND j.message_id=message_calendar_links.message_id AND j.kind='calendar_message' AND j.status IN ('pending','retrying','running'))`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET status='idle'
