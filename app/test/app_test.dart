@@ -879,4 +879,76 @@ void main() {
       live.dispose();
     }
   });
+
+  test('persisted pending ACK is flushed after transient failure and restart', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({
+      'events_cursor|http://gw|alice': 1,
+    });
+    var failAck = true;
+    final acks = <int>[];
+    final firstAckAttempted = Completer<void>();
+    final secondAckSucceeded = Completer<void>();
+    final mock = MockClient((req) async {
+      if (req.url.path == '/api/events/ack') {
+        final after = jsonDecode(req.body)['after'] as int;
+        if (failAck) {
+          if (!firstAckAttempted.isCompleted) firstAckAttempted.complete();
+          return http.Response(jsonEncode({'error': 'temporary outage'}), 503);
+        }
+        acks.add(after);
+        if (!secondAckSucceeded.isCompleted) secondAckSucceeded.complete();
+        return http.Response('', 204);
+      }
+      final after = req.url.queryParameters['after'];
+      final events = after == '1'
+          ? [
+              {'id': 2, 'uid': 7, 'type': 'message.received'},
+            ]
+          : [];
+      return http.Response(
+        jsonEncode({'events': events, 'last_id': 2, 'durable': true}),
+        200,
+      );
+    });
+
+    // Session 1: receives event 2, ACK fails with 503, then client stops (simulated reload/restart).
+    final api1 = ApiClient(httpClient: mock, baseUrl: 'http://gw');
+    final live1 = LiveUpdates(api1, login: 'alice');
+    final seen1 = <int>[];
+    final sub1 = live1.stream.listen((e) => seen1.add(e.id));
+    live1.start();
+    try {
+      await firstAckAttempted.future.timeout(const Duration(seconds: 4));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    } finally {
+      live1.stop();
+      await sub1.cancel();
+      live1.dispose();
+    }
+    expect(seen1, [2]);
+    final prefsAfterCrash = await SharedPreferences.getInstance();
+    expect(prefsAfterCrash.getInt('events_cursor|http://gw|alice'), 2);
+    expect(prefsAfterCrash.getInt('events_ack_pending|http://gw|alice'), 2);
+
+    // Session 2: Core recovers, new LiveUpdates instance flushes persisted ACK without duplicating event 2.
+    failAck = false;
+    final api2 = ApiClient(httpClient: mock, baseUrl: 'http://gw');
+    final live2 = LiveUpdates(api2, login: 'alice');
+    final seen2 = <int>[];
+    final sub2 = live2.stream.listen((e) => seen2.add(e.id));
+    live2.start();
+    try {
+      await secondAckSucceeded.future.timeout(const Duration(seconds: 4));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(acks, [2]);
+      expect(seen2, isEmpty);
+      final prefsAfterAck = await SharedPreferences.getInstance();
+      expect(prefsAfterAck.getInt('events_ack_pending|http://gw|alice'), isNull);
+    } finally {
+      live2.stop();
+      await sub2.cancel();
+      live2.dispose();
+    }
+  });
 }

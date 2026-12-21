@@ -96,26 +96,25 @@ func (a *App) runCalendarJob(ctx context.Context, j durableJob, store mailStore)
 	}}
 }
 
-func calendarJobKey(p queuedCalendar) string {
-	raw := encodeCalendar(p)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
-}
-
 func (api *mailAPI) queueCalendar(w http.ResponseWriter, r *http.Request, caller calendarCaller, kind string, p queuedCalendar) (createdEvent, bool) {
-	key := calendarJobKey(p)
 	p.Timezone = caller.Timezone
 	p.Language = caller.Language
+	var key string
 	if kind == "calendar_create" {
-		if p.Create.IdempotencyKey == "" {
-			p.Create.IdempotencyKey = "core:" + key
+		if explicit := strings.TrimSpace(p.Create.IdempotencyKey); explicit != "" {
+			hash := sha256.Sum256([]byte(explicit))
+			key = hex.EncodeToString(hash[:])
+		} else {
+			reqKey := newLeaseToken()
+			p.Create.IdempotencyKey = "core:" + reqKey
+			key = "req:" + reqKey
 		}
-		hash := sha256.Sum256([]byte(p.Create.IdempotencyKey))
-		key = hex.EncodeToString(hash[:])
 	} else if explicit := strings.TrimSpace(r.Header.Get("Idempotency-Key")); explicit != "" {
 		// A client can distinguish a new, intentional update/delete from replay.
 		hash := sha256.Sum256([]byte(explicit))
 		key = "explicit:" + hex.EncodeToString(hash[:])
+	} else {
+		key = "req:" + newLeaseToken()
 	}
 	j, err := api.app.Jobs.enqueue(r.Context(), durableJob{OwnerID: caller.OwnerID, Kind: kind, Key: key, Priority: 10, MaxAttempts: 3, SessionHash: hashToken(bearerToken(r)), Payload: encodeCalendar(p)})
 	if err != nil {
@@ -149,8 +148,14 @@ func (api *mailAPI) waitCalendarJob(w http.ResponseWriter, r *http.Request, j du
 			writeCalendarError(w, lang, errCalendarUnavailable)
 		case "calendar_auth_failed":
 			writeCalendarError(w, lang, errCalendarAuthFailed)
-		case "session_revoked", "cancelled":
-			writeError(w, 401, "session revoked or job cancelled")
+		case "session_revoked":
+			writeError(w, 401, "session revoked")
+		case "cancelled":
+			if u, valid := userBySession(bearerToken(r)); !valid || u.ID != j.OwnerID {
+				writeError(w, 401, "session revoked")
+			} else {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "calendar operation cancelled", "code": "cancelled"})
+			}
 		default:
 			var conflicts []calendarEvent
 			_ = json.Unmarshal([]byte(finished.Result), &conflicts)

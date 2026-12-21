@@ -5,11 +5,13 @@ import (
 	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	randv2 "math/rand/v2"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -56,10 +58,60 @@ type jobQueue struct {
 	maxTotal    int
 	maxOwner    int
 	ownerFilter string
+
+	cancelMu sync.Mutex
+	cancels  map[int64]context.CancelFunc
 }
 
 func newJobQueue(database *sql.DB) *jobQueue {
-	return &jobQueue{db: database, now: time.Now, lease: 30 * time.Second, maxTotal: 2000, maxOwner: 250, ownerFilter: ownerLogin}
+	return &jobQueue{
+		db:          database,
+		now:         time.Now,
+		lease:       30 * time.Second,
+		maxTotal:    2000,
+		maxOwner:    250,
+		ownerFilter: ownerLogin,
+		cancels:     map[int64]context.CancelFunc{},
+	}
+}
+
+func (q *jobQueue) registerCancel(jobID int64, cancel context.CancelFunc) {
+	q.cancelMu.Lock()
+	if q.cancels == nil {
+		q.cancels = map[int64]context.CancelFunc{}
+	}
+	q.cancels[jobID] = cancel
+	q.cancelMu.Unlock()
+}
+
+func (q *jobQueue) unregisterCancel(jobID int64) {
+	q.cancelMu.Lock()
+	delete(q.cancels, jobID)
+	q.cancelMu.Unlock()
+}
+
+func (q *jobQueue) notifyCancel(jobID int64) {
+	q.cancelMu.Lock()
+	fn := q.cancels[jobID]
+	q.cancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func sameJobPayload(kind, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if kind == "calendar_create" || kind == "calendar_update" || kind == "calendar_delete" || kind == "calendar_message" {
+		var pa, pb queuedCalendar
+		if json.Unmarshal([]byte(a), &pa) == nil && json.Unmarshal([]byte(b), &pb) == nil {
+			pa.Language = ""
+			pb.Language = ""
+			return encodeCalendar(pa) == encodeCalendar(pb)
+		}
+	}
+	return false
 }
 
 func scanJob(row interface{ Scan(...any) error }) (durableJob, error) {
@@ -99,7 +151,7 @@ func (q *jobQueue) enqueueTx(ctx context.Context, tx *sql.Tx, j durableJob) (dur
 	}
 	existing, err := scanJob(tx.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM durable_jobs WHERE owner_id=? AND kind=? AND dedupe_key=?", j.OwnerID, j.Kind, j.Key))
 	if err == nil {
-		if existing.Payload != j.Payload || existing.AccountID != j.AccountID || existing.MessageID != j.MessageID {
+		if !sameJobPayload(j.Kind, existing.Payload, j.Payload) || existing.AccountID != j.AccountID || existing.MessageID != j.MessageID {
 			return durableJob{}, errJobConflict
 		}
 		return existing, nil
@@ -236,12 +288,32 @@ func (q *jobQueue) recoverTx(ctx context.Context, tx *sql.Tx, now int64) error {
 }
 
 func (q *jobQueue) claim(ctx context.Context, worker string) (durableJob, error) {
+	now := q.now().UnixMilli()
+	// Fast read-only probe avoids opening BEGIN IMMEDIATE write locks when idle.
+	var probe int
+	probeErr := q.db.QueryRowContext(ctx, `SELECT 1 FROM durable_jobs j
+		WHERE (?='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=j.owner_id AND u.login=?))
+		AND (
+			(status='running' AND lease_until<=?)
+			OR (status IN ('pending','retrying') AND (
+				cancel_requested=1
+				OR (session_hash<>'' AND NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version))
+				OR (run_at<=? AND attempts<max_attempts
+					AND (account_id IS NULL OR NOT EXISTS(SELECT 1 FROM durable_jobs k WHERE k.owner_id=j.owner_id AND k.account_id=j.account_id AND k.status='running')))
+			))
+		) LIMIT 1`, q.ownerFilter, q.ownerFilter, now, now/1000, now).Scan(&probe)
+	if errors.Is(probeErr, sql.ErrNoRows) {
+		return durableJob{}, sql.ErrNoRows
+	}
+	if probeErr != nil {
+		return durableJob{}, probeErr
+	}
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
 		return durableJob{}, err
 	}
 	defer tx.Rollback()
-	now := q.now().UnixMilli()
+	now = q.now().UnixMilli()
 	if err = q.recoverTx(ctx, tx, now); err != nil {
 		return durableJob{}, err
 	}
@@ -387,7 +459,11 @@ func (q *jobQueue) cancel(ctx context.Context, owner, id int64) error {
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	q.notifyCancel(id)
+	return nil
 }
 
 func (q *jobQueue) wait(ctx context.Context, owner, id int64) (durableJob, error) {
@@ -405,9 +481,22 @@ func (q *jobQueue) wait(ctx context.Context, owner, id int64) (durableJob, error
 	}
 }
 
+var allowedJobStatuses = map[string]bool{
+	"pending":   true,
+	"running":   true,
+	"retrying":  true,
+	"completed": true,
+	"failed":    true,
+	"dead":      true,
+}
+
 func (q *jobQueue) monitor(w http.ResponseWriter, r *http.Request) {
 	owner := currentUser(r).ID
 	status := r.URL.Query().Get("status")
+	if status != "" && !allowedJobStatuses[status] {
+		writeError(w, http.StatusBadRequest, "invalid job status")
+		return
+	}
 	rows, err := q.db.QueryContext(r.Context(), `SELECT `+jobColumns+` FROM durable_jobs WHERE owner_id=? AND (?='' OR status=?) ORDER BY id DESC LIMIT 200`, owner, status, status)
 	if err != nil {
 		writeActionError(w, err)

@@ -35,4 +35,7 @@ class LocalChat:
             format=self.format,
             stream=False,
         )
-        return response.message
+        msg = response.message
+        if msg.content is None:
+            return Message(role=msg.role, content="")
+        return msg

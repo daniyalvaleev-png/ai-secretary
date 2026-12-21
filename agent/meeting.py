@@ -198,8 +198,8 @@ def extract_meeting(sender: str, subject: str, body: str, today: date, language:
 
     resp = extractor.invoke([SystemMessage(system), HumanMessage(fence_letter(sender, subject, body))])
     try:
-        raw = json.loads(resp.content)
-    except json.JSONDecodeError:
+        raw = json.loads(resp.content or "")
+    except (json.JSONDecodeError, TypeError):
         log.warning("Модель вернула некорректный JSON встречи")
         return None
 

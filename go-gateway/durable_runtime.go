@@ -97,16 +97,53 @@ func (a *App) startDurableWorkers(ctx context.Context) {
 				return
 			case <-ticker.C:
 			case <-cleanup.C:
-				if err := a.outboxStore.prune(ctx); err != nil && ctx.Err() == nil {
-					log.Print("outbox cleanup failed")
+				if err := a.pruneDurableHistory(ctx); err != nil && ctx.Err() == nil {
+					log.Print("durable history cleanup failed")
 				}
-				// Expire old ordinary work, preserving uncertain external writes
-				// and failed/dead analysis tombstones to prevent implicit retries.
-				_, _ = a.Jobs.db.ExecContext(ctx, `DELETE FROM job_attempts WHERE finished_at IS NOT NULL AND finished_at<? AND EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=job_attempts.owner_id AND j.id=job_attempts.job_id AND j.status IN ('completed','failed') AND j.kind IN ('sync','analysis','draft'))`, time.Now().Add(-30*24*time.Hour).UnixMilli())
-				_, _ = a.Jobs.db.ExecContext(ctx, `DELETE FROM durable_jobs WHERE status IN ('completed','failed') AND updated_at<? AND (kind IN ('sync','draft') OR (kind='analysis' AND status='completed'))`, time.Now().Add(-30*24*time.Hour).UnixMilli())
 			}
 		}
 	})
+}
+
+const maxRetainedOrdinaryJobsPerOwner = 2000
+
+func (a *App) pruneDurableHistory(ctx context.Context) error {
+	if a.outboxStore != nil {
+		if err := a.outboxStore.prune(ctx); err != nil {
+			return err
+		}
+	}
+	if a.Jobs == nil {
+		return nil
+	}
+	cutoffMs := a.Jobs.now().Add(-30 * 24 * time.Hour).UnixMilli()
+	// Expire old ordinary work while preserving dead/uncertain external writes,
+	// explicit-idempotency calendar records, and failed analysis tombstones (with their attempts).
+	// ON DELETE CASCADE cleans up job_attempts atomically with the deleted parent durable_jobs rows.
+	if _, err := a.Jobs.db.ExecContext(ctx, `DELETE FROM durable_jobs
+		WHERE status IN ('completed','failed') AND updated_at<?
+		AND (kind IN ('sync','draft')
+			OR (kind='analysis' AND status='completed')
+			OR (kind IN ('calendar_create','calendar_update','calendar_delete') AND dedupe_key LIKE 'req:%'))`, cutoffMs); err != nil {
+		return err
+	}
+	// Enforce per-owner bounded history even within the 30-day window so high-frequency
+	// sync/draft workloads cannot grow SQLite unboundedly.
+	if _, err := a.Jobs.db.ExecContext(ctx, `DELETE FROM durable_jobs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, row_number() OVER (PARTITION BY owner_id ORDER BY updated_at DESC, id DESC) AS rn
+				FROM durable_jobs
+				WHERE status IN ('completed','failed')
+				AND (kind IN ('sync','draft')
+					OR (kind='analysis' AND status='completed')
+					OR (kind IN ('calendar_create','calendar_update','calendar_delete') AND dedupe_key LIKE 'req:%'))
+			) WHERE rn > ?
+		)`, maxRetainedOrdinaryJobsPerOwner); err != nil {
+		return err
+	}
+	_, _ = a.Jobs.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	return nil
 }
 
 func (a *App) runDurableJob(parent context.Context, j durableJob) {
@@ -116,6 +153,8 @@ func (a *App) runDurableJob(parent context.Context, j durableJob) {
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	a.Jobs.registerCancel(j.ID, cancel)
+	defer a.Jobs.unregisterCancel(j.ID)
 	stopSession := func() {}
 	if j.SessionHash != "" {
 		ctx, stopSession = sessionHashOperationContext(ctx, a.Jobs.db, j.SessionHash, j.OwnerID)
@@ -126,8 +165,14 @@ func (a *App) runDurableJob(parent context.Context, j durableJob) {
 	heartbeatStop := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
-		ticker := time.NewTicker(a.Jobs.lease / 5)
+		hbInterval := a.Jobs.lease / 5
+		if hbInterval < 50*time.Millisecond {
+			hbInterval = 50 * time.Millisecond
+		}
+		pollInterval := min(hbInterval, 250*time.Millisecond)
+		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
+		lastHB := time.Now()
 		for {
 			select {
 			case <-heartbeatStop:
@@ -135,9 +180,19 @@ func (a *App) runDurableJob(parent context.Context, j durableJob) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !a.Jobs.heartbeat(ctx, j) {
-					cancel()
-					return
+				if time.Since(lastHB) >= hbInterval {
+					if !a.Jobs.heartbeat(ctx, j) {
+						cancel()
+						return
+					}
+					lastHB = time.Now()
+				} else {
+					var active int
+					err := a.Jobs.db.QueryRowContext(ctx, `SELECT 1 FROM durable_jobs WHERE owner_id=? AND id=? AND status='running' AND lease_token=? AND cancel_requested=0`, j.OwnerID, j.ID, j.LeaseToken).Scan(&active)
+					if errors.Is(err, sql.ErrNoRows) {
+						cancel()
+						return
+					}
 				}
 			}
 		}
@@ -319,29 +374,58 @@ func (a *App) runSend(ctx context.Context, j durableJob, store mailStore) jobOut
 	}}
 }
 
+func syncBackoffSeconds(interval, consecutiveErrors int64) int64 {
+	if interval <= 0 {
+		interval = 60
+	}
+	if consecutiveErrors <= 0 {
+		return interval
+	}
+	shift := consecutiveErrors - 1
+	if shift > 6 {
+		shift = 6
+	}
+	maxBackoff := int64(3600)
+	if interval > maxBackoff {
+		maxBackoff = interval
+	}
+	backoff := interval << shift
+	if backoff <= 0 || backoff > maxBackoff {
+		return maxBackoff
+	}
+	return backoff
+}
+
 func (a *App) scheduleMail(ctx context.Context) error {
 	// All configured owners are scheduled independently. Closed single-owner
 	// installs retain their restriction; multi-owner mode requires explicit opt-in.
-	now := time.Now().Unix()
-	rows, err := a.Jobs.db.QueryContext(ctx, `SELECT a.owner_id,a.id,a.config_revision,a.sync_interval_seconds
+	now := a.Jobs.now().Unix()
+	filter := a.Jobs.ownerFilter
+	rows, err := a.Jobs.db.QueryContext(ctx, `SELECT a.owner_id,a.id,a.config_revision,a.sync_interval_seconds,coalesce(s.last_attempt_at,0),coalesce(s.consecutive_errors,0)
 		FROM mail_accounts a JOIN users u ON u.id=a.owner_id LEFT JOIN mail_account_sync_state s ON s.owner_id=a.owner_id AND s.account_id=a.id AND s.folder=a.folder
 		WHERE a.enabled=1 AND a.archived_at IS NULL AND a.imap_host<>'' AND (?='' OR u.login=?)
 		AND coalesce(s.last_attempt_at,0)+a.sync_interval_seconds<=?
 		AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=a.owner_id AND j.account_id=a.id AND j.kind='sync' AND j.status IN ('pending','running','retrying'))
-		ORDER BY (SELECT count(*) FROM durable_jobs j WHERE j.owner_id=a.owner_id AND j.status IN ('pending','running','retrying')),coalesce(s.last_attempt_at,0),a.owner_id,a.id LIMIT 200`, ownerLogin, ownerLogin, now)
+		ORDER BY (SELECT count(*) FROM durable_jobs j WHERE j.owner_id=a.owner_id AND j.status IN ('pending','running','retrying')),coalesce(s.last_attempt_at,0),a.owner_id,a.id LIMIT 200`, filter, filter, now)
 	if err != nil {
 		return err
 	}
 	var jobs []durableJob
 	for rows.Next() {
 		var j durableJob
-		var interval int64
-		if err = rows.Scan(&j.OwnerID, &j.AccountID, &j.ConfigRevision, &interval); err != nil {
+		var interval, lastAttempt, consecutiveErrors int64
+		if err = rows.Scan(&j.OwnerID, &j.AccountID, &j.ConfigRevision, &interval, &lastAttempt, &consecutiveErrors); err != nil {
 			rows.Close()
 			return err
 		}
+		if lastAttempt > 0 && lastAttempt+syncBackoffSeconds(interval, consecutiveErrors) > now {
+			continue
+		}
+		if interval <= 0 {
+			interval = 60
+		}
 		j.Kind = "sync"
-		j.Key = fmt.Sprintf("%d:%d:%d", j.AccountID, j.ConfigRevision, now/interval)
+		j.Key = fmt.Sprintf("%d:%d:%d:%d", j.AccountID, j.ConfigRevision, consecutiveErrors, now/interval)
 		j.MaxAttempts = 4
 		j.Priority = 1
 		jobs = append(jobs, j)
@@ -360,6 +444,7 @@ func (a *App) scheduleMail(ctx context.Context) error {
 }
 
 func (a *App) scheduleAnalysis(ctx context.Context) error {
+	filter := a.Jobs.ownerFilter
 	rows, err := a.Jobs.db.QueryContext(ctx, `SELECT m.owner_id,m.account_id,m.id,m.revision,a.config_revision
 		FROM messages m JOIN mail_accounts a ON a.owner_id=m.owner_id AND a.id=m.account_id JOIN users u ON u.id=m.owner_id
 		LEFT JOIN user_settings st ON st.owner_id=m.owner_id
@@ -367,7 +452,7 @@ func (a *App) scheduleAnalysis(ctx context.Context) error {
 		AND a.enabled=1 AND a.archived_at IS NULL AND (?='' OR u.login=?)
 		AND coalesce(json_extract(st.ai_json,'$.auto_analyze'),1)<>0
 		AND NOT EXISTS(SELECT 1 FROM durable_jobs j WHERE j.owner_id=m.owner_id AND j.message_id=m.id AND j.kind='analysis' AND j.revision=m.revision AND j.config_revision=a.config_revision)
-		ORDER BY (SELECT count(*) FROM durable_jobs j WHERE j.owner_id=m.owner_id AND j.status IN ('pending','running','retrying')),m.id LIMIT 200`, ownerLogin, ownerLogin)
+		ORDER BY (SELECT count(*) FROM durable_jobs j WHERE j.owner_id=m.owner_id AND j.status IN ('pending','running','retrying')),m.id LIMIT 200`, filter, filter)
 	if err != nil {
 		return err
 	}

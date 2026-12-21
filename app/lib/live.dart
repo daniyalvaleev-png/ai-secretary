@@ -15,6 +15,7 @@ class LiveUpdates {
   final String? login;
   int? _ackPending;
   String get _cursorKey => "events_cursor|${api.baseUrl}|$login";
+  String get _ackKey => "events_ack_pending|${api.baseUrl}|$login";
 
   final ApiClient api;
   final _controller = StreamController<AppEvent>.broadcast();
@@ -64,9 +65,12 @@ class LiveUpdates {
           final (_, last, _) = await api.events(cancelToken: cancel);
           if (!_running) break;
           final prefs = await SharedPreferences.getInstance();
-          _last = api.eventsDurable && login != null
-              ? prefs.getInt(_cursorKey) ?? last
-              : last;
+          if (api.eventsDurable && login != null) {
+            _last = prefs.getInt(_cursorKey) ?? last;
+            _ackPending = prefs.getInt(_ackKey);
+          } else {
+            _last = last;
+          }
           continue;
         }
 
@@ -91,12 +95,16 @@ class LiveUpdates {
           final prefs = await SharedPreferences.getInstance();
           if (!_running) break;
           await prefs.setInt(_cursorKey, last);
-          if (events.isNotEmpty) _ackPending = last;
+          if (events.isNotEmpty) {
+            _ackPending = last;
+            await prefs.setInt(_ackKey, last);
+          }
           final ack = _ackPending;
           if (ack != null && _running) {
             try {
               await api.ackEvents(ack);
               _ackPending = null;
+              await prefs.remove(_ackKey);
             } on ApiException catch (e) {
               if (e.isUnauthorized) rethrow;
             }

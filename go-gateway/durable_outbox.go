@@ -52,7 +52,7 @@ func (o *durableOutbox) append(ctx context.Context, ev ScopedEvent) error {
 }
 
 func (o *durableOutbox) read(ctx context.Context, owner, after int64, limit int) ([]ScopedEvent, int64, bool, error) {
-	tx, err := o.db.BeginTx(ctx, nil)
+	tx, err := o.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, after, false, err
 	}
@@ -132,7 +132,7 @@ func (o *durableOutbox) read(ctx context.Context, owner, after int64, limit int)
 	if len(events) == 0 {
 		last = head
 	}
-	return events, last, resync, tx.Commit()
+	return events, last, resync, nil
 }
 
 func (o *durableOutbox) ReadAfter(ctx context.Context, owner int64, cursor string, limit int) ([]ScopedEvent, string, bool, error) {
@@ -268,8 +268,8 @@ func (o *durableOutbox) prune(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_events WHERE id<=(SELECT retained_after FROM outbox_state WHERE owner_id=outbox_events.owner_id)`); err != nil {
 		return err
 	}
-	// Expired session identifiers cannot receive deliveries; preserve event history.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_deliveries WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.token_hash=outbox_deliveries.consumer AND s.user_id=outbox_deliveries.owner_id AND s.expires_at>unixepoch())`); err != nil {
+	// Expired or auth_version-revoked sessions cannot receive deliveries; preserve event history.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_deliveries WHERE NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=outbox_deliveries.consumer AND s.user_id=outbox_deliveries.owner_id AND s.expires_at>unixepoch() AND s.auth_version=u.auth_version)`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -312,10 +312,13 @@ func (o *durableOutbox) handle(w http.ResponseWriter, r *http.Request, streams *
 		writeActionError(w, err)
 		return
 	}
-	events, dead, err := o.attempt(ctx, owner, hashToken(bearerToken(r)), events)
-	if err != nil {
-		writeActionError(w, err)
-		return
+	dead := false
+	if len(events) > 0 {
+		events, dead, err = o.attempt(ctx, owner, hashToken(bearerToken(r)), events)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
 	}
 	if u, valid := userBySession(bearerToken(r)); !valid || u.ID != owner {
 		writeError(w, 401, "session revoked")
