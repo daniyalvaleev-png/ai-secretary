@@ -1,12 +1,13 @@
-# Как устроен ИИ-секретарь сегодня (v0.5.1)
+# Как устроен ИИ-секретарь сегодня (v0.5.2)
 
-Срез `feature/v0.5.1-security-reliability` от `review/v0.5.0` (`becc3a0`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
+Срез `feature/v0.5.2-infrastructure-security` от `feature/v0.5.1-security-reliability` (`2e44db4`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
 
 ```mermaid
 flowchart LR
-  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + DraftStore + 14 Settings)"] -->|REST + Outbox cursor/ACK| Core
+  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + DraftStore + 14 Settings)"] -->|HTTPS same-origin Web / native Bearer| Proxy["TLS reverse proxy (Compose HTTPS) / Core TLS (native)"]
+  Proxy -->|REST + Outbox cursor/ACK| Core
   subgraph Core["go-gateway (Core Go :8080, SQLite v10 WAL)"]
-    API["Owner-scoped REST API\n(Auth, Setup, Mail, Calendar, Accounts, Jobs, Settings, Backup)"] --> DB[("secretary.db (v9)\ndurable_jobs / outbox / messages / accounts / sessions / user_settings")]
+    API["Owner-scoped REST API\n(Auth, Setup, Mail, Calendar, Accounts, Jobs, Settings, Backup)"] --> DB[("secretary.db (v10)\ndurable_jobs / outbox / messages / accounts / sessions / user_settings")]
     Sched["Multi-User Scheduler\n(fair per-owner, auto_sync_enabled)"] --> DB
     Workers["Durable Workers\n(atomic lease + fencing + heartbeat + DLQ)"] <--> DB
   end
@@ -54,3 +55,12 @@ flowchart LR
 - После выхода сессия и ключ Web удаляются из активного контекста. Зашифрованные несохранённые правки сохраняются для того же владельца и экземпляра. При восстановлении резервной копии сохраняются instance_id и ключи, при независимой установке создаётся новый instance_id.
 
 [Выпуск v0.5.1](RELEASE_V0.5.1.md)
+
+
+## Контур v0.5.2
+
+TLS reverse proxy — отдельный процесс из образа Core, доступный при compose.tls.yaml. Он не владеет бизнес-данными и не имеет доступа к SQLite или ключам почтовых аккаунтов. Core доступен proxy через выделенную сеть со статическим доверенным IP. Нативный TLS завершается внутри Core. HTTP loopback остаётся доступным в базовом режиме. HTTPS Web получает HttpOnly Secure cookie и несекретный контекст вкладки; нативные клиенты используют Bearer.
+
+Шифрование секретов аккаунтов использует версионированный MAIL_KEYRING_FILE поверх существующего поля key_version. Core schema v10 сохранена. Ротация офлайн, одной SQLite-транзакцией. Защищённый снимок содержит обе базы, конфигурацию, keyring и заданные TLS-файлы, шифруется отдельным ключом.
+
+[Развёртывание TLS](SECURITY_DEPLOYMENT.md) · [Управление ключами](KEY_MANAGEMENT.md) · [Выпуск v0.5.2](RELEASE_V0.5.2.md)

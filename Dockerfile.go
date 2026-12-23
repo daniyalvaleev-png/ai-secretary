@@ -9,7 +9,7 @@ COPY ${MODULE}/*.go ./
 COPY ops/probe.go /ops/probe.go
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -o /service . && \
-    CGO_ENABLED=0 go build -trimpath -o /probe /ops/probe.go && mkdir /data
+    CGO_ENABLED=0 go build -trimpath -o /probe /ops/probe.go && mkdir -m 0700 /data
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

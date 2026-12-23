@@ -47,7 +47,11 @@ class _SecretaryAppState extends State<SecretaryApp> {
     }
     final prefs = await SharedPreferences.getInstance();
     final server = prefs.getString(_serverKey);
-    if (server != null && server.isNotEmpty) widget.api.baseUrl = server;
+    if (server != null &&
+        server.isNotEmpty &&
+        !(kIsWeb && Uri.base.scheme == 'https')) {
+      widget.api.baseUrl = server;
+    }
 
     String? stored;
     try {
@@ -66,7 +70,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
     String? login;
     String? connectionError;
     var loadedSettings = UserSettings();
-    if (saved != null) {
+    if (saved != null || widget.api.cookieMode) {
       widget.api.token = saved;
       try {
         login = await widget.api.me(notifyUnauthorized: false);
@@ -134,6 +138,11 @@ class _SecretaryAppState extends State<SecretaryApp> {
   }
 
   Future<void> _forceLocalSignOut() async {
+    if (widget.api.cookieMode) {
+      final error = await _logout();
+      if (error != null && mounted) setState(() => _connectionError = error);
+      return;
+    }
     widget.api.token = null;
     await _forgetSession();
   }

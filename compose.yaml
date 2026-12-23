@@ -89,6 +89,7 @@ services:
       - core_data:/source/core
       - calendar_data:/source/calendar
       - ./ops/snapshot.py:/tool/snapshot.py:ro
+      - ./ops/file_security.py:/tool/file_security.py:ro
       - ${SNAPSHOT_DIR:-./backups}:/snapshots
     entrypoint: [python, /tool/snapshot.py]
 networks:

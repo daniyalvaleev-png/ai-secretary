@@ -18,7 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const appVersion = "0.5.1"
+const appVersion = "0.5.2"
 
 func sanitizeDeviceLabel(raw, userAgent string) string {
 	label := strings.TrimSpace(cleanText(raw))
@@ -185,11 +185,7 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	a.perLogin.reset(key)
 	activeSessions.revokeOwner(user.ID)
-	writeJSON(w, http.StatusOK, map[string]string{
-		"token":      token,
-		"expires_at": expires.Format(time.RFC3339),
-		"login":      user.Login,
-	})
+	writeSessionResponse(w, r, http.StatusOK, token, user.Login, expires)
 }
 
 func setupEnabled() bool {
@@ -224,7 +220,7 @@ func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.Host)
 	origin := r.Header.Get("Origin")
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if !setupEnabled() || !net.ParseIP(clientIP(r)).IsLoopback() || !(net.ParseIP(host).IsLoopback() || host == "localhost") || (origin != "" && origin != "http://"+r.Host) || media != "application/json" {
+	if !setupEnabled() || !net.ParseIP(clientIP(r)).IsLoopback() || !(net.ParseIP(host).IsLoopback() || host == "localhost") || (origin != "" && origin != "http://"+r.Host && !(secureRequest(r) && origin == publicOrigin())) || media != "application/json" {
 		writeError(w, 403, "local setup only")
 		return
 	}
@@ -270,11 +266,7 @@ func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{
-		"token":      token,
-		"expires_at": expires.Format(time.RFC3339),
-		"login":      u.Login,
-	})
+	writeSessionResponse(w, r, http.StatusCreated, token, u.Login, expires)
 }
 
 // purgeAccount permanently deletes an ALREADY-ARCHIVED mail account belonging to the

@@ -89,6 +89,10 @@ class ApiClient {
 
   String baseUrl;
   String? token;
+  bool get cookieMode =>
+      kIsWeb &&
+      Uri.base.scheme == 'https' &&
+      (baseUrl.isEmpty || Uri.tryParse(baseUrl)?.origin == Uri.base.origin);
 
   static String normalizeUrl(String s) {
     var u = s.trim();
@@ -103,7 +107,9 @@ class ApiClient {
 
   Map<String, String> get _headers => {
     'Content-Type': 'application/json',
-    if (token != null) 'Authorization': 'Bearer $token',
+    if (cookieMode) 'X-Secretary-Web': '1',
+    if (cookieMode && token != null) 'X-Session-Context': token!,
+    if (!cookieMode && token != null) 'Authorization': 'Bearer $token',
   };
 
   Future<http.Response> _awaitWithTimeout(
@@ -275,7 +281,7 @@ class ApiClient {
       },
       notifyUnauthorized: false,
     );
-    token = data['token'] as String;
+    token = data[cookieMode ? 'session_context' : 'token'] as String;
     return data['login'] as String;
   }
 
@@ -290,7 +296,7 @@ class ApiClient {
       },
       notifyUnauthorized: false,
     );
-    token = data['token'] as String;
+    token = data[cookieMode ? 'session_context' : 'token'] as String;
     return data['login'] as String;
   }
 
@@ -306,6 +312,7 @@ class ApiClient {
     final owner = data['owner_id'];
     if (instance is String && owner is int) {
       instanceScope = '$instance|$owner';
+      if (cookieMode) token = data['session_context'] as String;
       if (kIsWeb) {
         ClientStorage.activateWebDrafts(
           instanceScope!,
@@ -324,6 +331,7 @@ class ApiClient {
 
   Future<void> logout() async {
     try {
+      if (cookieMode && token == null) await me(notifyUnauthorized: false);
       await _send('POST', '/api/logout', notifyUnauthorized: false);
       token = null;
     } on ApiException catch (e) {
@@ -361,7 +369,7 @@ class ApiClient {
       body: {'current_password': currentPassword, 'new_password': newPassword},
       notifyUnauthorized: false,
     ) as Map<String, dynamic>;
-    token = data['token'] as String;
+    token = data[cookieMode ? 'session_context' : 'token'] as String;
     return token!;
   }
 

@@ -233,12 +233,17 @@ def verify(full=False):
     check("migration + backup restore", verify_migrations_and_backup_restore)
     check("forced Core crash + recovery", verify_core_crash)
     check("dependency audits", verify_vulnerabilities)
+    check("protected backup",lambda:run([str(venv_python()),"-m","unittest","discover","-s","ops","-p","test_protected_backup.py","-v"]))
     if full:
+        from file_security import require_space
+        require_space(ROOT,5*1024**3)
         check("Flutter Web build", lambda: build_web(SimpleNamespace(web_dir=ROOT / ".local/web")))
         check("first owner setup + restart", lambda: run([sys.executable, str(ROOT / "ops/smoke_setup.py")]))
         check("native + Edge + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/smoke.py"), "--browser", "--evidence", str(ROOT / ".local/evidence-v040")]))
         check("Compose + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/compose_smoke.py"), "--prefix", "aisec-v040", "--with-ollama"]))
         check("Compose security boundaries + Linux Agent", verify_docker_network_isolation)
+        check("native TLS",lambda:run([str(venv_python()),str(ROOT/"ops/smoke_tls.py")]))
+        check("Compose TLS",lambda:run([str(venv_python()),str(ROOT/"ops/smoke_tls.py"),"--compose"]))
         check("Go race detector", verify_race)
     if failures:
         raise SystemExit("Failed checks: " + ", ".join(failures))

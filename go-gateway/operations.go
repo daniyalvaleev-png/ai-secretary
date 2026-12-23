@@ -17,6 +17,9 @@ import (
 var ownerLogin string
 
 func validateServiceConfig(cfg Config, addr string) error {
+	if err := validateTLSConfig(); err != nil {
+		return err
+	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || (host != "127.0.0.1" && host != "::1" &&
 		!(os.Getenv("SECRETARY_CONTAINER") == "1" && host == "0.0.0.0")) {
@@ -45,7 +48,7 @@ func validateServiceConfig(cfg Config, addr string) error {
 		return err
 	}
 	if (os.Getenv("MAIL_SYNC_ENABLED") == "1" || os.Getenv("MAIL_SEND_ENABLED") == "1") &&
-		strings.TrimSpace(os.Getenv("MAIL_CREDENTIALS_KEY")) == "" {
+		strings.TrimSpace(os.Getenv("MAIL_CREDENTIALS_KEY")) == "" && os.Getenv("MAIL_KEYRING_FILE") == "" {
 		return errors.New("MAIL_CREDENTIALS_KEY is required when MAIL_SYNC_ENABLED=1 or MAIL_SEND_ENABLED=1")
 	}
 
@@ -174,21 +177,33 @@ func operationalHandler(app *App, state *integrationState, cfg Config) http.Hand
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", handleHealth)
 	mux.HandleFunc("GET /readyz", readiness)
+	mux.HandleFunc("GET /tls-status", tlsStatus)
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) { state.diagnose(w, r, app, cfg.OllamaURL) })
 	mux.Handle("/api/", api)
 	if dir := os.Getenv("WEB_ROOT"); dir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(dir)))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if publicOrigin() != "" && !secureRequest(r) {
+			remote, _, _ := net.SplitHostPort(r.RemoteAddr)
+			if !net.ParseIP(remote).IsLoopback() || (r.URL.Path != "/readyz" && r.URL.Path != "/livez") {
+				http.Error(w, "HTTPS required", 403)
+				return
+			}
+		}
+		if secureRequest(r) && publicOrigin() != "" && publicOrigin() != "https://"+r.Host {
+			http.Error(w, "invalid host", 403)
+			return
+		}
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {
 			host = r.Host
 		}
-		if host != "localhost" && host != "127.0.0.1" && host != "[::1]" && host != "::1" {
+		if host != "localhost" && host != "127.0.0.1" && host != "[::1]" && host != "::1" && !(secureRequest(r) && publicOrigin() == "https://"+r.Host) {
 			http.Error(w, "local host required", http.StatusForbidden)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		transportHandler(mux).ServeHTTP(w, r)
 	})
 }
 

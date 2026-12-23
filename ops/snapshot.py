@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+from file_security import protect
 
 DATABASES = {"core": "secretary.db", "calendar": "calendar.db"}
 
@@ -47,19 +48,22 @@ def transfer(mode, core, calendar, destination):
             raise ValueError(f"{label} checksum mismatch")
     # mkdir without exist_ok prevents replacement of an existing dataset.
     destination.mkdir(mode=0o700)
+    protect(destination,directory=True)
     hashes = {}
     for label, filename in DATABASES.items():
         child = destination / label
         child.mkdir(mode=0o700)
+        protect(child,directory=True)
         target = child / filename
         copy_db(sources[label], target)
-        target.chmod(0o600)
+        protect(target)
         hashes[label] = digest(target)
         print(f"{label}: integrity_check ok", flush=True)
     (destination / "manifest.json").write_text(
         json.dumps({"created_utc": datetime.now(timezone.utc).isoformat(), "sha256": hashes}, indent=2),
         encoding="utf8",
     )
+    protect(destination/"manifest.json")
     print(f"{mode}: complete")
 
 

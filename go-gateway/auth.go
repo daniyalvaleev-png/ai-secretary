@@ -411,7 +411,7 @@ func bearerToken(r *http.Request) string {
 	if token, ok := strings.CutPrefix(h, "Bearer "); ok {
 		return strings.TrimSpace(token)
 	}
-	return ""
+	return cookieToken(r)
 }
 
 // requireSession пускает только с действующей сессией и кладёт пользователя в контекст запроса
@@ -474,6 +474,11 @@ func (l *loginLimiter) reset(key string) {
 }
 
 func clientIP(r *http.Request) string {
+	if r.TLS == nil && secureRequest(r) {
+		if forwarded := net.ParseIP(r.Header.Get("X-Forwarded-For")); forwarded != nil {
+			return forwarded.String()
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -532,12 +537,15 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if previous := cookieToken(r); previous != "" && previous != token {
+		if err := deleteSession(previous); err != nil {
+			_ = deleteSession(token)
+			writeError(w, 500, "could not replace browser session")
+			return
+		}
+	}
 	log.Printf("🔓 Вход: %s с %s", u.Login, clientIP(r))
-	writeJSON(w, http.StatusOK, map[string]string{
-		"token":      token,
-		"expires_at": expires.Format(time.RFC3339),
-		"login":      u.Login,
-	})
+	writeSessionResponse(w, r, http.StatusOK, token, u.Login, expires)
 }
 
 // POST /api/logout — закрывает текущую сессию
@@ -547,6 +555,7 @@ func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "не удалось завершить сессию")
 		return
 	}
+	clearSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -557,6 +566,7 @@ func (a *authHandlers) logoutAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "не удалось завершить все сессии")
 		return
 	}
+	clearSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -568,6 +578,9 @@ func handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := map[string]any{"login": currentUser(r).Login, "owner_id": currentUser(r).ID, "instance_id": instance}
+	if webMode(r) {
+		response["session_context"] = sessionContext(bearerToken(r))
+	}
 	if r.URL.Query().Get("draft_key") == "1" {
 		owner := currentUser(r).ID
 		if _, err := db.ExecContext(r.Context(), `INSERT INTO owner_client_keys(owner_id,draft_key) VALUES(?,randomblob(32)) ON CONFLICT(owner_id) DO NOTHING`, owner); err != nil {

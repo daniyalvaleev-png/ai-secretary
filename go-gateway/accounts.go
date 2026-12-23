@@ -344,7 +344,7 @@ func (api *mailAPI) createAccount(w http.ResponseWriter, r *http.Request) {
 		hasSecrets = true
 	}
 	if hasSecrets {
-		secretRef := fmt.Sprintf("db-aesgcm-v%d:%d", secretKeyVersion, accountID)
+		secretRef := fmt.Sprintf("db-aesgcm-v%d:%d", api.app.Secrets.keyVersion, accountID)
 		if _, err = tx.ExecContext(ctx, `UPDATE mail_accounts SET secret_ref=? WHERE owner_id=? AND id=?`,
 			secretRef, store.ownerID, accountID); err != nil {
 			writeActionError(w, err)
@@ -637,15 +637,15 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var remainingSecrets int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM account_secrets WHERE owner_id=? AND account_id=?`,
-		store.ownerID, id).Scan(&remainingSecrets); err != nil {
+	var remainingSecrets, latestSecretVersion int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*),coalesce(max(key_version),0) FROM account_secrets WHERE owner_id=? AND account_id=?`,
+		store.ownerID, id).Scan(&remainingSecrets, &latestSecretVersion); err != nil {
 		writeActionError(w, err)
 		return
 	}
 	secretRef := ""
 	if remainingSecrets > 0 {
-		secretRef = fmt.Sprintf("db-aesgcm-v%d:%d", secretKeyVersion, id)
+		secretRef = fmt.Sprintf("db-aesgcm-v%d:%d", latestSecretVersion, id)
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE mail_accounts SET secret_ref=? WHERE owner_id=? AND id=?`,
 		secretRef, store.ownerID, id); err != nil {

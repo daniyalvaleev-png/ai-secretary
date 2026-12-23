@@ -7,6 +7,8 @@ from pathlib import Path
 import secrets
 import hashlib
 import csv
+import ssl
+from file_security import protect, require_space
 import shutil
 import subprocess
 import sys
@@ -86,6 +88,7 @@ def binaries(instance):
 
 
 def build(args):
+    require_space(ROOT, 512 * 1024**2)
     for label, binary in binaries(args.instance).items():
         run(["go", "build", "-trimpath", "-o", str(binary), "."], ROOT / MODULES[label])
 
@@ -106,6 +109,7 @@ def flutter_packages():
 
 
 def build_web(args):
+    require_space(ROOT, 1024**3)
     flutter_packages()
     run(["flutter", "--no-version-check", "build", "web", "--no-pub", "--no-web-resources-cdn",
          "--dart-define=API_URL=", "--output", str(args.web_dir)], ROOT / "app")
@@ -130,7 +134,7 @@ def supervise(args):
     legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}
     service_envs = {}
     for name in configs:
-        excluded = legacy_credentials | ({"LOCAL_SETUP_HASH", "LOCAL_SETUP_EXPIRES", "LOCAL_OWNER_SETUP"} if name != "core" else set()) | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
+        excluded = legacy_credentials | ({"LOCAL_SETUP_HASH", "LOCAL_SETUP_EXPIRES", "LOCAL_OWNER_SETUP", "MAIL_KEYRING_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE", "TLS_CA_FILE", "PUBLIC_HTTPS_ORIGIN", "TRUSTED_PROXY_IP"} if name != "core" else set()) | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
                                          else ({"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"} if name == "agent"
                                                else set()))
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
@@ -197,6 +201,22 @@ def write_setup_code(path):
 
 
 def start(args):
+    protect(args.config)
+    protect(args.instance, directory=True)
+    conf = settings(args.config)
+    for name in ("MAIL_KEYRING_FILE","TLS_KEY_FILE","TLS_CERT_FILE","TLS_CA_FILE"):
+        if conf.get(name):
+            path = Path(conf[name])
+            if not path.is_absolute():
+                raise ValueError(f"{name} requires absolute path")
+            protect(path)
+    for label in MODULES:
+        protect(args.instance / label, directory=True)
+        for path in (args.instance / label).iterdir():
+            if path.is_file() and not path.is_symlink():
+                protect(path)
+    for path in args.instance.glob("*.log"):
+        protect(path)
     pending = args.instance / "setup.pending"
     if fresh_instance(args):
         pending.touch(exist_ok=True)
@@ -244,12 +264,17 @@ def stop(args):
 
 
 def url(args, route):
+    origin = settings(args.config).get("PUBLIC_HTTPS_ORIGIN")
+    if origin and settings(args.config).get("TLS_CERT_FILE"): return origin+route
     return "http://127.0.0.1:" + settings(args.config).get("WEB_PORT", "8080") + route
 
 
 def reachable(args, route):
     try:
-        with urllib.request.urlopen(url(args, route), timeout=2) as response:
+        conf=settings(args.config)
+        context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
+        context.maximum_version=ssl.TLSVersion.TLSv1_2
+        with urllib.request.urlopen(url(args, route), timeout=2,context=context) as response:
             return response.status == 200
     except (OSError, urllib.error.URLError):
         return False
@@ -260,7 +285,7 @@ def test(args):
         run(["go", "test", "-count=1", "./..."], ROOT / module)
         run(["go", "vet", "./..."], ROOT / module)
         if args.race:
-            run(["go", "test", "-race", "-count=1", "./..."], ROOT / module)
+            run(["go", "test", "-race", "-timeout=30m", "-count=1", "./..."], ROOT / module)
     run([str(venv_python()), "-m", "pip", "check"])
     run([str(venv_python()), "-m", "unittest", "discover", "-v"], ROOT / "agent")
     run([sys.executable, "-m", "unittest", "discover", "-s", "ops", "-v"])
@@ -275,7 +300,7 @@ def main():
     parser.add_argument("--instance", type=Path, default=ROOT / ".local/default")
     parser.add_argument("--web-dir", type=Path, default=ROOT / ".local/web")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("doctor", "setup", "build", "build-web", "start", "stop", "status", "supervise", "owner", "reset-password"):
+    for name in ("doctor", "setup", "build", "build-web", "start", "stop", "status", "supervise", "owner", "reset-password", "rotate-credentials"):
         commands.add_parser(name)
     commands.add_parser("add-user").add_argument("login")
     commands.add_parser("test").add_argument("--race", action="store_true")
@@ -301,7 +326,10 @@ def main():
         import re
         if not re.fullmatch(r"[a-z0-9_.-]{3,32}", args.owner):
             raise ValueError("Owner login must match [a-z0-9_.-]{3,32}")
-        with args.config.open("x", encoding="utf8") as file:
+        fd=os.open(args.config,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+        os.close(fd)
+        protect(args.config)
+        with args.config.open("w", encoding="utf8") as file:
             file.write((ROOT / ".env.example").read_text(encoding="utf8").replace(
                 "OWNER_LOGIN=\n", f"OWNER_LOGIN={args.owner}\n"
             ).replace("AGENT_API_KEY=\n", f"AGENT_API_KEY={secrets.token_hex(32)}\n")
@@ -314,6 +342,15 @@ def main():
         if shutil.which("docker"):
             result = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True)
             print("Docker engine:", "available" if result.returncode == 0 else "unavailable")
+    elif action == "rotate-credentials":
+        if (args.instance / "supervisor.pid").exists():
+            raise ValueError("Stop instance before rotating credentials")
+        env=instance_env(args,args.instance/"stop")
+        if not env.get("MAIL_KEYRING_FILE"):
+            raise ValueError("MAIL_KEYRING_FILE required")
+        protect(Path(env["MAIL_KEYRING_FILE"]))
+        build(args)
+        run([str(binaries(args.instance)["core"]),"rotate-credentials",str(args.instance/"core/secretary.db")],env=env)
     elif action == "setup":
         run([sys.executable, "-m", "venv", str(venv_python().parent.parent)])
         run([str(venv_python()), "-m", "pip", "install", "--require-hashes",
@@ -324,6 +361,9 @@ def main():
             raise ValueError("Stop the native instance first")
         for label in MODULES:
             (args.instance / label).mkdir(parents=True, exist_ok=True)
+        protect(args.instance,directory=True)
+        for label in MODULES:
+            protect(args.instance/label,directory=True)
         if action == "start":
             start(args)
         elif action == "build":
@@ -348,7 +388,10 @@ def main():
     elif action == "stop":
         stop(args)
     elif action == "status":
-        with urllib.request.urlopen(url(args, "/api/status"), timeout=5) as response:
+        conf=settings(args.config)
+        context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
+        context.maximum_version=ssl.TLSVersion.TLSv1_2
+        with urllib.request.urlopen(url(args, "/api/status"), timeout=5,context=context) as response:
             print(response.read().decode())
     elif action == "logs":
         from collections import deque

@@ -143,7 +143,11 @@ func newCalendar(loc *time.Location) (Calendar, error) {
 		return newGoogleCalendar(getenvDefault("CALENDAR_GOOGLE_ID", "primary"), loc)
 	case "sqlite":
 		log.Println("📅 Календарь: локальный SQLite")
-		return NewSQLiteCalendar(getenvDefault("CALENDAR_DB", "calendar.db"), loc)
+		path := getenvDefault("CALENDAR_DB", "calendar.db")
+		if err := restrictRuntimeData(path); err != nil {
+			return nil, err
+		}
+		return NewSQLiteCalendar(path, loc)
 	default:
 		return nil, fmt.Errorf("CALENDAR_BACKEND=%q, а надо sqlite или google", backend)
 	}

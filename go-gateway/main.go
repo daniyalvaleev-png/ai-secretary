@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -92,6 +93,16 @@ func main() {
 	ownerLogin = strings.ToLower(strings.TrimSpace(os.Getenv("OWNER_LOGIN")))
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "rotate-credentials":
+			if err := rotateCredentials(os.Args[2:]); err != nil {
+				log.Fatal(err)
+			}
+			return
+		case "serve-proxy":
+			if err := runTLSProxy(); err != nil {
+				log.Fatal(err)
+			}
+			return
 		case "gmail-auth":
 			if err := runGmailAuth(); err != nil {
 				log.Fatal(err)
@@ -125,6 +136,9 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
+	if err := restrictRuntimeData(dbFile); err != nil {
+		return err
+	}
 	if err := initDB(); err != nil {
 		return err
 	}
@@ -136,16 +150,19 @@ func run() error {
 	if os.Getenv("MULTI_USER_ENABLED") == "1" {
 		ownerLogin = ""
 	}
+	secrets, err := newSecretBoxFromEnv()
+	if err != nil {
+		return err
+	}
+	if err := checkOrRotateSecrets(ctx, db, secrets, false); err != nil {
+		return err
+	}
 	if err := recoverScopedMail(ctx, db, ownerLogin); err != nil {
 		return err
 	}
 	cleanupSessions()
 
 	state := &integrationState{states: map[string]string{"imap": "blocked", "smtp": "blocked", "gmail": "blocked", "telegram": "blocked"}}
-	secrets, err := newSecretBoxFromEnv()
-	if err != nil {
-		return err
-	}
 	app := &App{
 		RuntimeContext: ctx,
 		AgentURL:       getenvDefault("AGENT_URL", "http://127.0.0.1:8090"),
@@ -187,9 +204,15 @@ func run() error {
 
 	app.startDurableWorkers(ctx)
 	srv := &http.Server{Handler: operationalHandler(app, state, cfg), ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(listener) }()
+	go func() {
+		if os.Getenv("TLS_CERT_FILE") != "" {
+			serveErr <- srv.ServeTLS(listener, os.Getenv("TLS_CERT_FILE"), os.Getenv("TLS_KEY_FILE"))
+		} else {
+			serveErr <- srv.Serve(listener)
+		}
+	}()
 	log.Printf("Core listening on %s", addr)
 	select {
 	case err = <-serveErr:

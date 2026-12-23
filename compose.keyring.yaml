@@ -1,0 +1,7 @@
+services:
+  core:
+    environment:
+      MAIL_KEYRING_FILE: /keys/mail-keyring.json
+      MAIL_CREDENTIALS_KEY: ""
+    volumes:
+      - ${MAIL_KEYRING_FILE:?configure mail keyring}:/keys/mail-keyring.json:ro

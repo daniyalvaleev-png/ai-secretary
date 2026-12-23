@@ -1,6 +1,8 @@
 /.local/
 setup.code
 setup.pending
+mail-keyring*.json
+*.aisec-backup
 /backups/
 .env
 .env.*

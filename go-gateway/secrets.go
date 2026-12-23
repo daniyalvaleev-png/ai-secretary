@@ -28,6 +28,7 @@ var errSecretNotFound = errors.New("учётные данные аккаунта
 type secretBox struct {
 	aead       cipher.AEAD
 	keyVersion int
+	versions   map[int]cipher.AEAD
 }
 
 func newSecretBoxFromHex(hexKey string) (*secretBox, error) {
@@ -43,6 +44,9 @@ func newSecretBoxFromHex(hexKey string) (*secretBox, error) {
 }
 
 func newSecretBoxFromEnv() (*secretBox, error) {
+	if path := os.Getenv("MAIL_KEYRING_FILE"); path != "" {
+		return loadKeyring(path)
+	}
 	return newSecretBoxFromHex(os.Getenv("MAIL_CREDENTIALS_KEY"))
 }
 
@@ -85,11 +89,15 @@ func (b *secretBox) open(ownerID, accountID int64, kind string, keyVersion int, 
 	if b == nil || b.aead == nil {
 		return "", ErrNotConfigured{"ключ шифрования учётных данных (MAIL_CREDENTIALS_KEY)"}
 	}
-	if keyVersion != b.keyVersion || len(nonce) != b.aead.NonceSize() {
+	aead := b.aead
+	if keyVersion != b.keyVersion {
+		aead = b.versions[keyVersion]
+	}
+	if aead == nil || len(nonce) != aead.NonceSize() {
 		return "", errors.New("повреждённый зашифрованный секрет")
 	}
 	aad := secretAAD(ownerID, accountID, kind, keyVersion)
-	plain, err := b.aead.Open(nil, nonce, ciphertext, aad)
+	plain, err := aead.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return "", errors.New("не удалось расшифровать учётные данные аккаунта")
 	}

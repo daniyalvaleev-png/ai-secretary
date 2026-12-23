@@ -1,0 +1,46 @@
+# Use with compose.yaml. Only the reverse proxy publishes a loopback port.
+services:
+  core:
+    ports: !reset []
+    environment:
+      PUBLIC_HTTPS_ORIGIN: ${PUBLIC_HTTPS_ORIGIN:?configure HTTPS origin}
+      TRUSTED_PROXY_IP: ${TLS_PROXY_IP:-10.254.233.2}
+    networks:
+      private: {}
+      calendar_internal: {}
+      egress: {}
+      tls_ingress:
+        ipv4_address: "${TLS_CORE_IP:-10.254.233.3}"
+  proxy:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile.go
+      args: {MODULE: go-gateway}
+    command: [serve-proxy]
+    environment:
+      SECRETARY_MANAGED: "1"
+      PUBLIC_HTTPS_ORIGIN: ${PUBLIC_HTTPS_ORIGIN:?configure HTTPS origin}
+      TLS_CERT_FILE: /tls/server.pem
+      TLS_KEY_FILE: /tls/server.key
+    volumes:
+      - ${TLS_CERT_FILE:?configure cert}:/tls/server.pem:ro
+      - ${TLS_KEY_FILE:?configure key}:/tls/server.key:ro
+    ports: ["127.0.0.1:${TLS_PORT:-8443}:8443"]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    networks:
+      tls_ingress:
+        ipv4_address: ${TLS_PROXY_IP:-10.254.233.2}
+      tls_public: {}
+    depends_on:
+      core:
+        condition: service_healthy
+networks:
+  tls_public: {}
+  tls_ingress:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${TLS_INGRESS_SUBNET:-10.254.233.0/29}"
