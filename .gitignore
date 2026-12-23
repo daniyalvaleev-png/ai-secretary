@@ -1,4 +1,6 @@
 /.local/
+setup.code
+setup.pending
 /backups/
 .env
 .env.*

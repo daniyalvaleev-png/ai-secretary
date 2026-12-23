@@ -5,6 +5,8 @@ from datetime import datetime
 import os
 from pathlib import Path
 import secrets
+import hashlib
+import csv
 import shutil
 import subprocess
 import sys
@@ -115,8 +117,11 @@ def supervise(args):
     env = instance_env(args, stopped)
     # Only a new native instance may expose the local first-owner flow.
     env.pop("LOCAL_OWNER_SETUP", None)
-    if fresh_instance(args):
+    if (args.instance / "setup.pending").is_file():
+        code = (args.instance / "setup.code").read_text(encoding="ascii").strip()
         env["LOCAL_OWNER_SETUP"] = "1"
+        env["LOCAL_SETUP_HASH"] = hashlib.sha256(code.encode()).hexdigest()
+        env["LOCAL_SETUP_EXPIRES"] = str(int(time.time()) + 900)
     configs = {name: (args.instance / name, [str(path)]) for name, path in binaries(args.instance).items()}
     configs["agent"] = (
         ROOT / "agent", [str(venv_python()), str(ROOT / "ops" / "agent_runner.py")]
@@ -125,7 +130,7 @@ def supervise(args):
     legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}
     service_envs = {}
     for name in configs:
-        excluded = legacy_credentials | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
+        excluded = legacy_credentials | ({"LOCAL_SETUP_HASH", "LOCAL_SETUP_EXPIRES", "LOCAL_OWNER_SETUP"} if name != "core" else set()) | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
                                          else ({"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"} if name == "agent"
                                                else set()))
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
@@ -153,6 +158,9 @@ def supervise(args):
                             command, cwd=cwd, env=service_envs[name], stdin=subprocess.DEVNULL,
                             stdout=logs[name], stderr=subprocess.STDOUT,
                         )
+                    if (args.instance / "setup.pending").is_file() and reachable(args, "/readyz"):
+                        (args.instance / "setup.pending").unlink(missing_ok=True)
+                        (args.instance / "setup.code").unlink(missing_ok=True)
                     time.sleep(2)
             finally:
                 stopped.touch()
@@ -173,8 +181,28 @@ def fresh_instance(args):
             and all(not any((args.instance / label).iterdir()) for label in MODULES))
 
 
+def write_setup_code(path):
+    # Restrict the generated file before writing the secret. Inherit no shared ACL.
+    if not path.exists():
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    if WINDOWS:
+        identity = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+        sid = next(csv.reader(identity.splitlines()))[1]
+        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        path.chmod(0o600)
+    path.write_text(secrets.token_urlsafe(24), encoding="ascii")
+
+
 def start(args):
-    fresh = fresh_instance(args)
+    pending = args.instance / "setup.pending"
+    if fresh_instance(args):
+        pending.touch(exist_ok=True)
+    fresh = pending.is_file() and settings(args.config).get("MULTI_USER_ENABLED") != "1"
+    if fresh:
+        write_setup_code(args.instance / "setup.code")
     if not fresh and not (args.instance / "core/secretary.db").is_file():
         raise ValueError("Create the owner or restore a copy on this instance first")
     if not (args.web_dir / "index.html").is_file():
@@ -188,11 +216,13 @@ def start(args):
     for _ in range(30):
         if process.poll() is not None:
             raise RuntimeError("Supervisor failed to start. Consult supervisor.log")
-        if fresh and (args.instance / "supervisor.pid").exists() and reachable(args, "/api/setup/status"):
-            print("Open the local app to register the configured owner. Readiness requires registration.")
-            return
         if (args.instance / "supervisor.pid").exists() and reachable(args, "/readyz"):
+            pending.unlink(missing_ok=True)
+            (args.instance / "setup.code").unlink(missing_ok=True)
             print("Core ready. Run status to inspect non-blocking integrations.")
+            return
+        if fresh and (args.instance / "supervisor.pid").exists() and reachable(args, "/api/setup/status"):
+            print("Open the local app. Setup code valid for 15 minutes is in", args.instance / "setup.code")
             return
         time.sleep(0.5)
     (args.instance / "stop").touch()

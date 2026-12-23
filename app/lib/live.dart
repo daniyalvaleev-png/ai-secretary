@@ -14,8 +14,8 @@ class LiveUpdates {
 
   final String? login;
   int? _ackPending;
-  String get _cursorKey => "events_cursor|${api.baseUrl}|$login";
-  String get _ackKey => "events_ack_pending|${api.baseUrl}|$login";
+  String get _cursorKey => "events_cursor|${api.storageScope}|$login";
+  String get _ackKey => "events_ack_pending|${api.storageScope}|$login";
 
   final ApiClient api;
   final _controller = StreamController<AppEvent>.broadcast();

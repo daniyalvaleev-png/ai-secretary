@@ -1,3 +1,7 @@
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:secretary_app/client_storage.dart';
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -203,7 +207,9 @@ class FullV050Gateway {
     if (req.headers['Authorization'] != 'Bearer tok-owner') {
       return _json({'error': 'нужно войти'}, 401);
     }
-    if (p == '/api/me') return _json({'login': 'alice'});
+    if (p == '/api/me') {
+      return _json({'login': 'alice', 'instance_id': 'fixture', 'owner_id': 1});
+    }
     if (p == '/api/logout') return http.Response('', 204);
     if (p == '/api/status') {
       return _json({
@@ -234,6 +240,9 @@ class FullV050Gateway {
     if (p == '/api/settings' && m == 'GET') return _json(settings);
     if (p == '/api/settings' && m == 'PATCH') {
       final b = jsonDecode(req.body) as Map<String, dynamic>;
+      if (b["expected_version"] != settingsVersion) {
+        return _json({"error": "Settings changed"}, 409);
+      }
       settingsVersion++;
       settings['version'] = settingsVersion;
       if (b['language'] != null) settings['language'] = b['language'];
@@ -483,7 +492,10 @@ class FullV050Gateway {
 }
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+  });
 
   test(
     'reject cleartext remote endpoints before credentials leave the client',
@@ -528,6 +540,74 @@ void main() {
     expect(await DraftStore.load('a', 'bob', 1), 'edit');
   });
 
+  test(
+    'legacy drafts are preserved in quarantine until explicit recovery',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({
+        'local_draft|https://old|alice|41': ['7', 'old draft'],
+        'session_token': 'old-session',
+      });
+      await ClientStorage.migrateDrafts();
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey('local_draft|https://old|alice|41'), false);
+      expect(await DraftStore.load('instance|1', 'alice', 41), isNull);
+      expect(
+        await DraftStore.legacyDraft('https://old', 'alice', 41, 8),
+        isNull,
+      );
+      final draft = await DraftStore.legacyDraft('https://old', 'alice', 41, 7);
+      expect(draft, 'old draft');
+      await DraftStore.recoverLegacy(
+        'https://old',
+        'instance|1',
+        'alice',
+        41,
+        7,
+        draft!,
+      );
+      expect(await DraftStore.load('instance|1', 'alice', 41), 'old draft');
+      expect(
+        await DraftStore.legacyDraft('https://old', 'alice', 41, 7),
+        isNull,
+      );
+      expect(await ClientStorage.readSession(), 'old-session');
+      expect(prefs.containsKey('session_token'), false);
+      expect(await ClientStorage.readSession(), 'old-session');
+      await ClientStorage.writeSession(null);
+      expect(await ClientStorage.readSession(), isNull);
+    },
+  );
+
+  test(
+    'web draft encryption binds ciphertext to owner, instance and message',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final key = SecretKey(List.filled(32, 7));
+      final a = ProtectedDraftStorage.web('instance|1', key);
+      final b = ProtectedDraftStorage.web(
+        'instance|2',
+        SecretKey(List.filled(32, 8)),
+      );
+      await a.write(key: 'message-1', value: 'private edit');
+      final prefs = await SharedPreferences.getInstance();
+      final stored = prefs.getString('protected_draft|instance|1|message-1')!;
+      expect(stored, isNot(contains('private edit')));
+      expect(await b.read(key: 'message-1'), isNull);
+      expect(
+        await ProtectedDraftStorage.web(
+          'instance|1',
+          key,
+        ).read(key: 'message-1'),
+        'private edit',
+      );
+      await prefs.setString('protected_draft|instance|2|message-1', stored);
+      await expectLater(b.read(key: 'message-1'), throwsA(anything));
+      await prefs.setString('protected_draft|instance|1|message-2', stored);
+      await expectLater(a.read(key: 'message-2'), throwsA(anything));
+    },
+  );
+
   test('late 401 cannot invalidate replacement session', () async {
     final reply = Completer<http.Response>();
     final api = ApiClient(httpClient: MockClient((_) => reply.future))
@@ -539,9 +619,67 @@ void main() {
     expect(api.token, 'new');
   });
 
+  testWidgets('compact login with keyboard and English labels', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 760);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+    final gw = FullV050Gateway();
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('English'));
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.widgetWithText(TextField, 'Login'));
+    await tester.enterText(find.widgetWithText(TextField, 'Login'), 'alice');
+    await tester.ensureVisible(find.widgetWithText(TextField, 'Password'));
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'fixture-password',
+    );
+    await tester.ensureVisible(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('stale settings patch preserves unsaved form after refresh', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
+    final gw = FullV050Gateway();
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+    final profile = find.byType(TextField).first;
+    await tester.enterText(profile, 'unsaved profile');
+    gw.settingsVersion++;
+    gw.settings['version'] = gw.settingsVersion;
+    (gw.settings['profile'] as Map)['display_name'] = 'remote profile';
+    await tester.tap(find.text('Тёмная'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(profile).controller!.text,
+      'unsaved profile',
+    );
+    expect(find.text('Settings changed'), findsWidgets);
+  });
+
   testWidgets('search goes to Core for mail outside initial page', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
     final gw = FullV050Gateway();
     await tester.pumpWidget(
@@ -634,6 +772,7 @@ void main() {
   testWidgets(
     'settings: live dark theme, English switch, session revoke & backup export',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
       final gw = FullV050Gateway();
       await tester.pumpWidget(
@@ -702,6 +841,7 @@ void main() {
   testWidgets(
     'multi-account manager: add, test, archive, and permanently delete',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
       final gw = FullV050Gateway();
       await tester.pumpWidget(
@@ -738,6 +878,7 @@ void main() {
   testWidgets('calendar CRUD: create event, check conflicts, and delete', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
     final gw = FullV050Gateway();
     await tester.pumpWidget(
@@ -774,6 +915,7 @@ void main() {
   testWidgets(
     'durable jobs monitor: inspect DLQ error explanation, cancel job, and outbox deliveries',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
       final gw = FullV050Gateway();
       await tester.pumpWidget(
@@ -812,6 +954,7 @@ void main() {
   testWidgets(
     'local draft autosave persists across screen close + send_unknown reconcile',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok-owner'});
       final gw = FullV050Gateway();
       await tester.pumpWidget(
@@ -833,7 +976,7 @@ void main() {
       );
       await tester.pump();
       expect(
-        await DraftStore.load('https://gw', 'alice', 101),
+        await DraftStore.load('fixture|1', 'alice', 101),
         'Мой несохранённый черновик',
       );
       await tester.tap(find.byType(BackButton));

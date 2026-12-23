@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,7 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const appVersion = "0.5.0"
+const appVersion = "0.5.1"
 
 func sanitizeDeviceLabel(raw, userAgent string) string {
 	label := strings.TrimSpace(cleanText(raw))
@@ -49,6 +51,7 @@ func sanitizeDeviceLabel(raw, userAgent string) string {
 type sessionView struct {
 	ID          int64  `json:"id"`
 	DeviceLabel string `json:"device_label"`
+	DeviceID    string `json:"device_id"`
 	CreatedAt   string `json:"created_at"`
 	ExpiresAt   string `json:"expires_at"`
 	Current     bool   `json:"current"`
@@ -57,10 +60,10 @@ type sessionView struct {
 func handleListSessions(w http.ResponseWriter, r *http.Request) {
 	ownerID := currentUser(r).ID
 	currentHash := hashToken(bearerToken(r))
-	rows, err := db.QueryContext(r.Context(), `SELECT s.rowid, s.token_hash, s.device_label, s.created_at, s.expires_at
+	rows, err := db.QueryContext(r.Context(), `SELECT s.session_id, s.token_hash, s.device_label, s.device_id, s.created_at, s.expires_at
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.user_id=? AND s.expires_at>? AND s.auth_version=u.auth_version
-		ORDER BY s.created_at DESC, s.rowid DESC`, ownerID, time.Now().Unix())
+		ORDER BY s.created_at DESC, s.session_id DESC`, ownerID, time.Now().Unix())
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -69,8 +72,8 @@ func handleListSessions(w http.ResponseWriter, r *http.Request) {
 	out := []sessionView{}
 	for rows.Next() {
 		var id, createdAt, expiresAt int64
-		var tokenHash, deviceLabel string
-		if err = rows.Scan(&id, &tokenHash, &deviceLabel, &createdAt, &expiresAt); err != nil {
+		var tokenHash, deviceLabel, deviceID string
+		if err = rows.Scan(&id, &tokenHash, &deviceLabel, &deviceID, &createdAt, &expiresAt); err != nil {
 			writeActionError(w, err)
 			return
 		}
@@ -80,6 +83,7 @@ func handleListSessions(w http.ResponseWriter, r *http.Request) {
 		out = append(out, sessionView{
 			ID:          id,
 			DeviceLabel: deviceLabel,
+			DeviceID:    deviceID,
 			CreatedAt:   time.Unix(createdAt, 0).UTC().Format(time.RFC3339),
 			ExpiresAt:   time.Unix(expiresAt, 0).UTC().Format(time.RFC3339),
 			Current:     tokenHash == currentHash,
@@ -99,7 +103,7 @@ func handleRevokeSessionByID(w http.ResponseWriter, r *http.Request) {
 	}
 	ownerID := currentUser(r).ID
 	var tokenHash string
-	err := db.QueryRowContext(r.Context(), `DELETE FROM sessions WHERE rowid=? AND user_id=? RETURNING token_hash`, id, ownerID).Scan(&tokenHash)
+	err := db.QueryRowContext(r.Context(), `DELETE FROM sessions WHERE session_id=? AND user_id=? RETURNING token_hash`, id, ownerID).Scan(&tokenHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "сессия не найдена")
 		return
@@ -160,12 +164,17 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 401, "session expired")
 		return
 	}
+	var deviceID string
+	if err = tx.QueryRowContext(r.Context(), `SELECT device_id FROM sessions WHERE token_hash=?`, hashToken(bearerToken(r))).Scan(&deviceID); err != nil {
+		writeActionError(w, err)
+		return
+	}
 	if _, err = tx.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id=?`, user.ID); err != nil {
 		writeActionError(w, err)
 		return
 	}
 	device := sanitizeDeviceLabel(req.DeviceLabel, r.UserAgent())
-	token, expires, err := issueSession(tx, user.ID, device, verified.authVersion+1)
+	token, expires, err := issueSession(tx, user.ID, device, verified.authVersion+1, deviceID)
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -204,6 +213,12 @@ func handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"initialized": !empty || !setupEnabled(), "multi_user_enabled": os.Getenv("MULTI_USER_ENABLED") == "1", "version": appVersion})
 }
 
+func validSetupCode(code string) bool {
+	expiry, err := strconv.ParseInt(os.Getenv("LOCAL_SETUP_EXPIRES"), 10, 64)
+	expected := os.Getenv("LOCAL_SETUP_HASH")
+	return err == nil && time.Now().Unix() < expiry && len(expected) == 64 && subtle.ConstantTimeCompare([]byte(hashToken(code)), []byte(expected)) == 1
+}
+
 func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	host, _, _ := net.SplitHostPort(r.Host)
@@ -218,11 +233,17 @@ func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		SetupCode   string `json:"setup_code"`
 		Login       string `json:"login"`
 		Password    string `json:"password"`
 		DeviceLabel string `json:"device_label"`
+		DeviceID    string `json:"device_id"`
 	}
 	if !decodeMailInput(w, r, &req) {
+		return
+	}
+	if !validSetupCode(req.SetupCode) {
+		writeError(w, 403, "Invalid or expired setup code")
 		return
 	}
 	login, err := validateCredentials(req.Login, req.Password)
@@ -244,7 +265,7 @@ func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
-	token, expires, err := issueSession(db, u.ID, device, u.authVersion)
+	token, expires, err := issueSession(db, u.ID, device, u.authVersion, req.DeviceID)
 	if err != nil {
 		writeActionError(w, err)
 		return

@@ -870,7 +870,7 @@ func TestMultiAccountAndSettingsPersistAcrossRestart(t *testing.T) {
 	if err := syncSvc.SyncAccount(context.Background(), 1, acc.ID); err != nil {
 		t.Fatal(err)
 	}
-	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"timezone":"UTC","sync":{"default_interval_seconds":180}}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"expected_version":1,"timezone":"UTC","sync":{"default_interval_seconds":180}}`, 200)
 
 	// Simulate Core server restart: close SQLite and reopen via initDB.
 	if err := db.Close(); err != nil {

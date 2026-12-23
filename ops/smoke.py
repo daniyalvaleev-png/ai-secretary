@@ -105,6 +105,42 @@ def browser(base, password, evidence):
                 page.screenshot(path=evidence / "preview.png")
             cancel.click()
             cancel.wait_for(state="hidden")
+            marker = "fixture-encrypted-local-edit"
+            editor = page.get_by_role("textbox").last
+            editor.click()
+            page.keyboard.press("End")
+            page.keyboard.type(marker)
+            page.wait_for_function("() => Object.keys(localStorage).some(k => k.includes('protected_draft|'))", timeout=10000)
+            assert page.evaluate("(marker) => Object.keys(localStorage).filter(k => k.includes('protected_draft|')).every(k => !localStorage.getItem(k).includes(marker))", marker)
+            assert not page.evaluate("Object.keys(localStorage).some(k => k.endsWith('session_token'))")
+            page.wait_for_timeout(1000)
+            print("Browser protected draft ciphertext verified")
+            # A real page reload loses the in-memory token and key. Re-login
+            # must recover the owner-bound ciphertext, not a fresh server draft.
+            page.reload()
+            page.locator("flt-semantics-placeholder").evaluate("(node) => node.click()", timeout=30000)
+            page.get_by_role("textbox", name="Логин", exact=True).click()
+            page.keyboard.type(LOGIN)
+            page.get_by_role("textbox", name="Пароль", exact=True).click()
+            page.keyboard.type(password)
+            with page.expect_response(lambda res: "/api/emails?" in res.url) as listing:
+                with page.expect_response(lambda res: res.url.endswith("/api/login")) as login:
+                    page.keyboard.press("Enter")
+            assert login.value.status == 200 and listing.value.status == 200
+            page.wait_for_timeout(600)
+            with page.expect_response(lambda res: res.url.endswith(f"/api/emails/{UID}")) as detail:
+                page.mouse.click(140, 205)
+            assert detail.value.status == 200
+            editor = page.get_by_role("textbox").last
+            editor.scroll_into_view_if_needed()
+            editor.click()
+            page.wait_for_function("""(marker) => {
+                let element = document.activeElement;
+                while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+                return (element?.value || element?.textContent || "").includes(marker);
+            }""", arg=marker, timeout=10000)
+            assert not page.evaluate("Object.keys(localStorage).some(k => k.endsWith('session_token'))")
+            print("Browser re-login after reload restored protected local draft")
             assert request(base, f"/api/emails/{UID}")[0] == 401
             print("Browser: login, mailbox, card, signed server preview and cancel")
         finally:
@@ -207,6 +243,7 @@ def smoke(with_browser, web_dir, port, evidence=None):
                 "imap_port": 993,
             })[0] == 400
             code, updated_settings = request(base, "/api/settings", token, {
+                "expected_version": request(base, "/api/settings", token)[1]["version"],
                 "language": "ru",
                 "timezone": "Asia/Almaty",
                 "sync": {"default_interval_seconds": 180},

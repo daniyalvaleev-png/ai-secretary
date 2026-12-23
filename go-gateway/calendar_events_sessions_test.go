@@ -365,8 +365,8 @@ func TestCoreCalendarTwoOwnersIsolationExternalIDsAndOwnerSpoofing(t *testing.T)
 	app.ScopedEvents = NewScopedEventHub(50, DefaultResourceOwnerVerifier(db))
 
 	// Configure distinct timezones and languages for Owner A and Owner B.
-	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"timezone":"Asia/Tokyo","language":"en"}`, 200)
-	apiCall(t, f, "PATCH", "/api/settings", f.b, `{"timezone":"America/New_York","language":"ru"}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"expected_version":1,"timezone":"Asia/Tokyo","language":"en"}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", f.b, `{"expected_version":1,"timezone":"America/New_York","language":"ru"}`, 200)
 
 	// Spoofing owner_id in JSON body is rejected with 400.
 	apiCall(t, f, "POST", "/api/calendar/events", f.a,
@@ -512,7 +512,7 @@ func TestCoreSettingsTimezoneAndLanguageAppliedToAgentAndCalendar(t *testing.T) 
 		ScopedCalendar: calClient,
 	}
 	f := newScopedFixture(t, app)
-	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"timezone":"Asia/Tokyo","language":"en"}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", f.a, `{"expected_version":1,"timezone":"Asia/Tokyo","language":"en"}`, 200)
 
 	apiCall(t, f, "POST", "/api/emails/101/confirm", f.a, "", 202)
 	app.Wait()

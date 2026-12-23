@@ -121,7 +121,7 @@ def verify_core_crash():
                     assert code == 200 and export["owner"] == name and not export["accounts"]
                     assert export["secrets_included"] is False and token not in json.dumps(export)
                     code, counts = request(base, "/api/backup/status", other)
-                    assert code == 200 and counts["schema_version"] == 9
+                    assert code == 200 and counts["schema_version"] == 10
                     assert counts["messages_count"] == counts["accounts_active"] == 0
                     assert request(base, f"/api/sessions/{primary[0]['id']}", other, method="DELETE")[0] == 404
                     assert request(base, "/api/accounts/1/purge", other, {"confirm": True})[0] == 404
@@ -235,6 +235,7 @@ def verify(full=False):
     check("dependency audits", verify_vulnerabilities)
     if full:
         check("Flutter Web build", lambda: build_web(SimpleNamespace(web_dir=ROOT / ".local/web")))
+        check("first owner setup + restart", lambda: run([sys.executable, str(ROOT / "ops/smoke_setup.py")]))
         check("native + Edge + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/smoke.py"), "--browser", "--evidence", str(ROOT / ".local/evidence-v040")]))
         check("Compose + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/compose_smoke.py"), "--prefix", "aisec-v040", "--with-ollama"]))
         check("Compose security boundaries + Linux Agent", verify_docker_network_isolation)

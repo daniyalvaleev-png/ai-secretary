@@ -90,6 +90,7 @@ def smoke(project_prefix, with_ollama, web_dir=None):
             })
             assert code == 201 and acc["has_imap_password"] is True
             code, cfg = request(base, "/api/settings", token, {
+                "expected_version": request(base, "/api/settings", token)[1]["version"],
                 "timezone": "UTC",
                 "sync": {"default_interval_seconds": 240},
             }, method="PATCH")

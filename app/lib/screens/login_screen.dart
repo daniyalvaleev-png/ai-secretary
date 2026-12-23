@@ -17,7 +17,10 @@ class _LoginScreenState extends State<LoginScreen> {
   final _login = TextEditingController();
   final _password = TextEditingController();
   final _confirmPassword = TextEditingController();
+  final _setupCode = TextEditingController();
   late final _server = TextEditingController(text: widget.api.baseUrl);
+  bool _english = false;
+  String tr(String ru, String en) => _english ? en : ru;
   bool _loading = false;
   bool _showServer = false;
   bool _hidePassword = true;
@@ -44,7 +47,10 @@ class _LoginScreenState extends State<LoginScreen> {
       if (!mounted) return;
       if (status.initialized) {
         setState(() {
-          _error = 'Владелец уже создан на этом сервере — выполните вход';
+          _error = tr(
+            'Владелец уже создан на этом сервере — выполните вход',
+            'An owner already exists. Sign in.',
+          );
         });
       } else {
         setState(() {
@@ -54,6 +60,12 @@ class _LoginScreenState extends State<LoginScreen> {
       }
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error = "Не удалось открыть защищённое хранилище / Protected storage unavailable",
+        );
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -64,6 +76,7 @@ class _LoginScreenState extends State<LoginScreen> {
     _login.dispose();
     _password.dispose();
     _confirmPassword.dispose();
+    _setupCode.dispose();
     _server.dispose();
     super.dispose();
   }
@@ -73,16 +86,25 @@ class _LoginScreenState extends State<LoginScreen> {
     final loginText = _login.text.trim();
     final passText = _password.text;
     if (loginText.isEmpty || passText.isEmpty) {
-      setState(() => _error = 'Введи логин и пароль');
+      setState(
+        () => _error = tr('Введи логин и пароль', 'Enter login and password'),
+      );
       return;
     }
     if (_registerMode) {
       if (passText.runes.length < 10) {
-        setState(() => _error = 'Пароль должен быть не короче 10 символов');
+        setState(
+          () => _error = tr(
+            'Пароль должен быть не короче 10 символов',
+            'Use at least 10 characters',
+          ),
+        );
         return;
       }
       if (passText != _confirmPassword.text) {
-        setState(() => _error = 'Пароли не совпадают');
+        setState(
+          () => _error = tr('Пароли не совпадают', 'Passwords do not match'),
+        );
         return;
       }
     }
@@ -95,11 +117,21 @@ class _LoginScreenState extends State<LoginScreen> {
     });
     try {
       final login = _registerMode
-          ? await widget.api.setupOwner(loginText, passText)
+          ? await widget.api.setupOwner(
+              loginText,
+              passText,
+              _setupCode.text.trim(),
+            )
           : await widget.api.login(loginText, passText);
       if (mounted) await widget.onLoggedIn(login);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error = "Не удалось открыть защищённое хранилище / Protected storage unavailable",
+        );
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -142,9 +174,18 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ],
                         ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: _loading
+                                ? null
+                                : () => setState(() => _english = !_english),
+                            child: Text(_english ? 'Русский' : 'English'),
+                          ),
+                        ),
                         const SizedBox(height: 18),
                         Text(
-                          'ИИ-секретарь',
+                          tr('ИИ-секретарь', 'AI Secretary'),
                           textAlign: TextAlign.center,
                           style: theme.textTheme.headlineSmall?.copyWith(
                             fontWeight: FontWeight.w800,
@@ -154,8 +195,14 @@ class _LoginScreenState extends State<LoginScreen> {
                         const SizedBox(height: 6),
                         Text(
                           _registerMode
-                              ? 'Первый запуск: создайте аккаунт владельца'
-                              : 'Локальный AI-ассистент для почты, календаря и задач',
+                              ? tr(
+                                  'Первый запуск: создайте аккаунт владельца',
+                                  'First run: create the owner account',
+                                )
+                              : tr(
+                                  'Локальный AI-ассистент для почты, календаря и задач',
+                                  'Local AI assistant for email, calendar and jobs',
+                                ),
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
@@ -164,9 +211,12 @@ class _LoginScreenState extends State<LoginScreen> {
                         const SizedBox(height: 24),
                         TextField(
                           controller: _login,
-                          decoration: const InputDecoration(
-                            labelText: 'Логин',
-                            prefixIcon: Icon(Icons.person_outline, size: 20),
+                          decoration: InputDecoration(
+                            labelText: tr('Логин', 'Login'),
+                            prefixIcon: const Icon(
+                              Icons.person_outline,
+                              size: 20,
+                            ),
                           ),
                           autofillHints: const [AutofillHints.username],
                           textInputAction: TextInputAction.next,
@@ -175,9 +225,12 @@ class _LoginScreenState extends State<LoginScreen> {
                         TextField(
                           controller: _password,
                           decoration: InputDecoration(
-                            labelText: 'Пароль',
+                            labelText: tr('Пароль', 'Password'),
                             helperText: _registerMode
-                                ? 'Минимум 10 символов'
+                                ? tr(
+                                    'Минимум 10 символов',
+                                    'At least 10 characters',
+                                  )
                                 : null,
                             prefixIcon: const Icon(
                               Icons.lock_outline,
@@ -185,8 +238,8 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                             suffixIcon: IconButton(
                               tooltip: _hidePassword
-                                  ? 'Показать пароль'
-                                  : 'Скрыть пароль',
+                                  ? tr('Показать пароль', 'Show password')
+                                  : tr('Скрыть пароль', 'Hide password'),
                               icon: Icon(
                                 _hidePassword
                                     ? Icons.visibility_outlined
@@ -206,12 +259,26 @@ class _LoginScreenState extends State<LoginScreen> {
                           onSubmitted: _registerMode ? null : (_) => _submit(),
                         ),
                         if (_registerMode) ...[
+                          TextField(
+                            controller: _setupCode,
+                            obscureText: true,
+                            decoration: InputDecoration(
+                              labelText: "Код настройки / Setup code",
+                              helperText: "setup.code (15 min)",
+                            ),
+                          ),
                           const SizedBox(height: 12),
                           TextField(
                             controller: _confirmPassword,
-                            decoration: const InputDecoration(
-                              labelText: 'Повторите пароль',
-                              prefixIcon: Icon(Icons.lock_reset, size: 20),
+                            decoration: InputDecoration(
+                              labelText: tr(
+                                'Повторите пароль',
+                                'Repeat password',
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.lock_reset,
+                                size: 20,
+                              ),
                             ),
                             obscureText: _hidePassword,
                             onSubmitted: (_) => _submit(),
@@ -221,8 +288,8 @@ class _LoginScreenState extends State<LoginScreen> {
                           const SizedBox(height: 12),
                           TextField(
                             controller: _server,
-                            decoration: const InputDecoration(
-                              labelText: 'Адрес сервера',
+                            decoration: InputDecoration(
+                              labelText: tr('Адрес сервера', 'Server address'),
                               helperText: 'Например, http://127.0.0.1:8080',
                               prefixIcon: Icon(Icons.dns_outlined, size: 20),
                             ),
@@ -249,7 +316,9 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ),
                                 )
                               : Text(
-                                  _registerMode ? 'Создать владельца' : 'Войти',
+                                  _registerMode
+                                      ? tr('Создать владельца', 'Create owner')
+                                      : tr('Войти', 'Sign in'),
                                 ),
                         ),
                         const SizedBox(height: 8),
@@ -259,8 +328,14 @@ class _LoginScreenState extends State<LoginScreen> {
                             _registerMode
                                 ? 'У меня уже есть аккаунт'
                                 : (_canRegisterOwner
-                                      ? 'Создать первого владельца'
-                                      : 'Первый запуск? Создать владельца'),
+                                      ? tr(
+                                          'Создать первого владельца',
+                                          'Create first owner',
+                                        )
+                                      : tr(
+                                          'Первый запуск? Создать владельца',
+                                          'First run? Create owner',
+                                        )),
                           ),
                         ),
                         const SizedBox(height: 6),
@@ -270,8 +345,11 @@ class _LoginScreenState extends State<LoginScreen> {
                           icon: const Icon(Icons.dns_outlined, size: 16),
                           label: Text(
                             _showServer
-                                ? 'Скрыть адрес сервера'
-                                : 'Сервер: ${widget.api.baseUrl}',
+                                ? tr(
+                                    'Скрыть адрес сервера',
+                                    'Hide server address',
+                                  )
+                                : '${tr('Сервер', 'Server')}: ${widget.api.baseUrl}',
                             overflow: TextOverflow.ellipsis,
                           ),
                           style: TextButton.styleFrom(

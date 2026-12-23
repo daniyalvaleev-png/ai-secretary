@@ -186,7 +186,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
     if (ok != true) return;
     await _withBusy(acc.id, () async {
-      final server = widget.api.baseUrl;
+      final server = widget.api.storageScope;
       await widget.api.purgeAccount(acc.id);
       await DraftStore.clearAccount(server, widget.login, acc.id);
       _toast(_s.t('Аккаунт удалён', 'Account deleted'));

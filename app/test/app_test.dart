@@ -1,3 +1,5 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -103,7 +105,13 @@ class FakeGateway {
     if (path == '/api/settings') {
       return http.Response(jsonEncode({'onboarding_completed': true}), 200);
     }
-    if (path == '/api/me') return _json({'login': 'daniyal'});
+    if (path == '/api/me') {
+      return _json({
+        'login': 'daniyal',
+        'instance_id': 'fixture',
+        'owner_id': 1,
+      });
+    }
     if (path == '/api/events') {
       final after = int.tryParse(req.url.queryParameters['after'] ?? '');
       if (after == null) return _json({'events': [], 'last_id': _lastEventId});
@@ -191,7 +199,10 @@ class FakeGateway {
 }
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+  });
 
   testWidgets('вход → список → письмо → черновик → правка → отправка', (
     tester,
@@ -219,8 +230,10 @@ void main() {
     await tester.pumpAndSettle();
 
     // Токен запомнился — после перезапуска входить заново не нужно
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), 'tok');
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      'tok',
+    );
 
     // «Ждут решения»: только «Кино», мошенническое письмо уже отправлено и скрыто
     expect(find.text('Кино'), findsOneWidget);
@@ -279,6 +292,7 @@ void main() {
   });
 
   testWidgets('отправка упала — приложение об этом говорит', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..failSend = true;
     gw.emails[7]!
@@ -312,6 +326,7 @@ void main() {
   testWidgets('подозрительное письмо: главная кнопка — «Отклонить»', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     gw.emails[8]!['status'] = 'pending';
@@ -361,6 +376,7 @@ void main() {
   testWidgets('новое письмо появляется сразу, с плашкой «Открыть»', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     await tester.pumpWidget(
@@ -420,6 +436,7 @@ void main() {
   testWidgets('спам: видно причину, «Не спам» возвращает письмо', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     gw.emails[10] = {
@@ -458,6 +475,7 @@ void main() {
   });
 
   testWidgets('сессия протухла — назад на экран входа', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'old-token'});
     final gw = FakeGateway();
     await tester.pumpWidget(
@@ -468,13 +486,16 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Войти'), findsOneWidget);
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), isNull);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
   });
 
   testWidgets('предпросмотр показывает отправителя и передаёт preview_token', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..staleSendToken = true;
     gw.emails[7]!
@@ -510,6 +531,7 @@ void main() {
   testWidgets('конфликт сохранения оставляет локальный черновик', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     gw.emails[7]!
@@ -542,6 +564,7 @@ void main() {
   testWidgets(
     'временная недоступность Core сохраняет локальную сессию и восстанавливается',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok'});
       final gw = FakeGateway()..coreUnavailable = true;
       final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
@@ -551,8 +574,10 @@ void main() {
       // Сессия НЕ удалена из-за сетевого сбоя, показан экран недоступности
       expect(find.text('Сервер временно недоступен'), findsOneWidget);
       expect(find.text('Войти'), findsNothing);
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString('session_token'), 'tok');
+      expect(
+        await const FlutterSecureStorage().read(key: 'session_token'),
+        'tok',
+      );
       expect(api.token, 'tok');
 
       // Core вернулся — повторное подключение открывает входящие без повторного входа
@@ -567,6 +592,7 @@ void main() {
   testWidgets('ошибка серверного logout не удаляет сессию и не скрывает сбой', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..failLogout = true;
     final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
@@ -582,8 +608,10 @@ void main() {
     // Сервер вернул 500 — локальная сессия сохранена, показан диалог о неподтверждённом выходе
     expect(find.text('Выход не подтверждён сервером'), findsOneWidget);
     expect(find.textContaining('оставаться активной'), findsOneWidget);
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), 'tok');
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      'tok',
+    );
     expect(api.token, 'tok');
 
     // Сервер починился — повторный выход подтверждён и очищает локальную сессию
@@ -591,7 +619,10 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Повторить выход'));
     await tester.pumpAndSettle();
     expect(find.text('Войти'), findsOneWidget);
-    expect(prefs.getString('session_token'), isNull);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
     expect(api.token, isNull);
     expect(gw.loggedOutOnServer, isTrue);
   });
@@ -622,6 +653,7 @@ void main() {
   testWidgets('ошибка добавления в календарь не показывает ложный успех', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..failCalendar = true;
     gw.emails[7]!
@@ -651,6 +683,7 @@ void main() {
   testWidgets(
     'экран календаря показывает ошибку обновления после загрузки и восстанавливается',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({'session_token': 'tok'});
       final gw = FakeGateway();
       gw.calendarEvents.add({
@@ -689,6 +722,7 @@ void main() {
   testWidgets('просроченная сессия (401) при старте очищается ровно один раз', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'expired-tok'});
     final gw = FakeGateway();
     final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
@@ -702,8 +736,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Войти'), findsOneWidget);
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), isNull);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
     expect(api.token, isNull);
     expect(unauthorizedCallbacks, 0);
   });
@@ -711,6 +747,7 @@ void main() {
   testWidgets(
     'переключение пользователей очищает письма и календарь предыдущего владельца',
     (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({});
       var activeUser = 'alice';
       final client = MockClient((req) async {
@@ -740,7 +777,13 @@ void main() {
         if (path == '/api/me') {
           final user = auth.replaceFirst('Bearer tok-', '');
           return http.Response.bytes(
-            utf8.encode(jsonEncode({'login': user})),
+            utf8.encode(
+              jsonEncode({
+                'login': user,
+                'instance_id': 'fixture',
+                'owner_id': 1,
+              }),
+            ),
             200,
             headers: {'content-type': 'application/json'},
           );
@@ -840,6 +883,7 @@ void main() {
   );
   test('durable cursor resumes per owner and acknowledges events', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({
       'events_cursor|https://gw|alice': 1,
       'events_cursor|https://gw|bob': 99,
@@ -890,6 +934,7 @@ void main() {
     'persisted pending ACK is flushed after transient failure and restart',
     () async {
       TestWidgetsFlutterBinding.ensureInitialized();
+      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({
         'events_cursor|https://gw|alice': 1,
       });

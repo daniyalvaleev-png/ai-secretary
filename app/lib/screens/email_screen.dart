@@ -43,7 +43,8 @@ class _EmailScreenState extends State<EmailScreen> {
   bool _restoredLocalDraft = false;
   Timer? _poll;
   bool _applying = false;
-  late final String _server = widget.api.baseUrl;
+  int? _editRevision;
+  late final String _server = widget.api.storageScope;
   StreamSubscription<AppEvent>? _events;
 
   @override
@@ -71,6 +72,7 @@ class _EmailScreenState extends State<EmailScreen> {
     if (_email == null || _applying) return;
     // Persist immediately, including reverts, before the route can be popped.
     if (_draftEdited) {
+      _editRevision ??= _email!.revision;
       unawaited(
         DraftStore.save(
           _server,
@@ -78,6 +80,7 @@ class _EmailScreenState extends State<EmailScreen> {
           widget.uid,
           _draft.text,
           accountId: _email!.accountId,
+          revision: _editRevision,
         ).catchError((Object error) {
           if (mounted) {
             _toast(
@@ -90,6 +93,7 @@ class _EmailScreenState extends State<EmailScreen> {
         }),
       );
     } else {
+      _editRevision = null;
       unawaited(DraftStore.clear(_server, widget.login, widget.uid));
     }
     if (mounted) setState(() {});
@@ -107,9 +111,52 @@ class _EmailScreenState extends State<EmailScreen> {
           accountId: fetched.accountId,
         );
       }
+      if (localDraft == null && _email == null && mounted) {
+        final legacy = await DraftStore.legacyDraft(
+          widget.api.baseUrl,
+          widget.login,
+          fetched.uid,
+          fetched.accountId,
+        );
+        if (legacy != null &&
+            mounted &&
+            await _ask(
+              _s.t('Восстановить старый черновик?', 'Recover previous draft?'),
+              _s.t(
+                'Подтвердите, что это тот же сервер, ящик и письмо. Старые данные не содержат идентификатор экземпляра.',
+                'Confirm this is the same server, mailbox and message. Older drafts lack an instance ID.',
+              ),
+              _s.t('Восстановить', 'Recover'),
+            ) &&
+            mounted) {
+          await DraftStore.recoverLegacy(
+            widget.api.baseUrl,
+            _server,
+            widget.login,
+            fetched.uid,
+            fetched.accountId,
+            legacy,
+          );
+          localDraft = legacy;
+        }
+      }
+      if (localDraft != null && _email == null) {
+        _editRevision =
+            await DraftStore.revision(_server, widget.login, fetched.uid) ??
+            fetched.revision;
+      }
       _apply(fetched, restoredLocalDraft: localDraft);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error = _s.t(
+            "Не удалось прочитать защищённый черновик",
+            "Could not read protected draft",
+          ),
+        );
+      }
     }
   }
 
@@ -164,6 +211,7 @@ class _EmailScreenState extends State<EmailScreen> {
       });
     } else if (replaceDraft || (draftChanged && !preserveDraft)) {
       _draft.text = e.draft;
+      if (!preserveDraft) _editRevision = null;
       _restoredLocalDraft = false;
     }
 
@@ -230,15 +278,28 @@ class _EmailScreenState extends State<EmailScreen> {
     return ok == true;
   }
 
+  Future<bool> _confirmDraftRevision(Email current) async {
+    if (_editRevision == null || _editRevision == current.revision) return true;
+    final approved = await _ask(
+      _s.t('Черновик изменён на сервере', 'Draft changed on server'),
+      '${_s.t('Текущий текст на сервере:', 'Current server draft:')}\n\n${current.draft}',
+      _s.t('Использовать мои правки', 'Use my edits'),
+    );
+    if (!mounted || !approved) return false;
+    _editRevision = current.revision;
+    return true;
+  }
+
   Future<void> _saveDraftOnly() async {
     final e = _email;
     if (e == null || _draft.text.trim().isEmpty) return;
+    if (!await _confirmDraftRevision(e) || !mounted) return;
     setState(() => _working = true);
     try {
       final saved = await widget.api.editDraft(
         e.uid,
         _draft.text,
-        expectedRevision: e.revision,
+        expectedRevision: _editRevision ?? e.revision,
       );
       await DraftStore.clear(_server, widget.login, e.uid);
       _apply(saved, replaceDraft: true);
@@ -255,6 +316,8 @@ class _EmailScreenState extends State<EmailScreen> {
 
   Future<void> _send() async {
     final e = _email!;
+    if (_draftEdited && !await _confirmDraftRevision(e)) return;
+    if (!mounted) return;
     setState(() => _working = true);
     MailPreview preview;
     try {
@@ -262,7 +325,7 @@ class _EmailScreenState extends State<EmailScreen> {
         final saved = await widget.api.editDraft(
           e.uid,
           _draft.text,
-          expectedRevision: e.revision,
+          expectedRevision: _editRevision ?? e.revision,
         );
         await DraftStore.clear(_server, widget.login, e.uid);
         _apply(saved, replaceDraft: true);

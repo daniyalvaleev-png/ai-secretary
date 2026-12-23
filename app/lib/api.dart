@@ -1,3 +1,7 @@
+import 'client_storage.dart';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -255,11 +259,20 @@ class ApiClient {
         as Map<String, dynamic>,
   );
 
-  Future<String> setupOwner(String login, String password) async {
+  Future<String> setupOwner(
+    String login,
+    String password,
+    String setupCode,
+  ) async {
     final data = await _send(
       'POST',
       '/api/setup/owner',
-      body: {'login': login, 'password': password},
+      body: {
+        'login': login,
+        'password': password,
+        'setup_code': setupCode,
+        'device_id': await ClientStorage.deviceId(),
+      },
       notifyUnauthorized: false,
     );
     token = data['token'] as String;
@@ -270,20 +283,44 @@ class ApiClient {
     final data = await _send(
       'POST',
       '/api/login',
-      body: {'login': login, 'password': password},
+      body: {
+        'login': login,
+        'password': password,
+        'device_id': await ClientStorage.deviceId(),
+      },
       notifyUnauthorized: false,
     );
     token = data['token'] as String;
     return data['login'] as String;
   }
 
-  Future<String> me({bool notifyUnauthorized = true}) async =>
-      (await _send(
-            'GET',
-            '/api/me',
-            notifyUnauthorized: notifyUnauthorized,
-          ))['login']
-          as String;
+  String? instanceScope;
+  String get storageScope => instanceScope ?? baseUrl;
+  Future<String> me({bool notifyUnauthorized = true}) async {
+    final data = await _send(
+      'GET',
+      kIsWeb ? '/api/me?draft_key=1' : '/api/me',
+      notifyUnauthorized: notifyUnauthorized,
+    );
+    final instance = data['instance_id'];
+    final owner = data['owner_id'];
+    if (instance is String && owner is int) {
+      instanceScope = '$instance|$owner';
+      if (kIsWeb) {
+        ClientStorage.activateWebDrafts(
+          instanceScope!,
+          data['draft_key'] as String,
+        );
+        await ClientStorage.migrateDrafts(
+          server: baseUrl,
+          login: data['login'] as String,
+        );
+      }
+    } else {
+      throw ApiException(0, 'Server instance identity unavailable');
+    }
+    return data['login'] as String;
+  }
 
   Future<void> logout() async {
     try {

@@ -30,6 +30,12 @@ def smoke(web):
             run("start")
             assert request(base, "/api/setup/status")[1]["initialized"] is False
             assert request(base, "/readyz")[0] == 503
+            previous_code = (root / "instance/setup.code").read_text().strip()
+            run("stop")
+            run("start")
+            assert request(base, "/api/setup/status")[1]["initialized"] is False
+            assert (root / "instance/setup.code").read_text().strip() != previous_code
+            assert request(base, "/api/setup/owner", data={"login": LOGIN, "password": secrets.token_hex(16), "setup_code": previous_code})[0] == 403
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(channel="msedge" if sys.platform == "win32" else None)
                 try:
@@ -43,7 +49,7 @@ def smoke(web):
                     submit = page.get_by_role("button", name="Создать владельца", exact=True)
                     submit.wait_for()
                     password = secrets.token_hex(16)
-                    for label, value in (("Логин", LOGIN), ("Пароль", password), ("Повторите пароль", password)):
+                    for label, value in (("Логин", LOGIN), ("Пароль", password), ("Повторите пароль", password), ("Код настройки / Setup code", (root / "instance/setup.code").read_text().strip())):
                         page.get_by_role("textbox", name=label, exact=True).click()
                         page.keyboard.type(value)
                     with page.expect_response(lambda r: r.url.endswith("/api/setup/owner")) as created:

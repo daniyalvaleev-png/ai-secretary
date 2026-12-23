@@ -54,7 +54,7 @@ func TestV050MigrationV8ToV9RollbackAndDataPreservation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	migrationScalar(t, raw2, 9, "PRAGMA user_version")
+	migrationScalar(t, raw2, 10, "PRAGMA user_version")
 	migrationScalar(t, raw2, "en", "SELECT language FROM user_settings WHERE owner_id=1")
 	migrationScalar(t, raw2, "system", "SELECT theme_mode FROM user_settings WHERE owner_id=1")
 	migrationScalar(t, raw2, 0, "SELECT onboarding_completed FROM user_settings WHERE owner_id=1")
@@ -81,8 +81,8 @@ func TestV050ExtendedSettingsPersistenceValidationAndEnforcement(t *testing.T) {
 	}
 
 	// Reject invalid theme_mode and reject disabling require_send_confirmation.
-	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"appearance":{"theme_mode":"neon"}}`, 400)
-	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"automation":{"require_send_confirmation":false}}`, 400)
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":1,"appearance":{"theme_mode":"neon"}}`, 400)
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":1,"automation":{"require_send_confirmation":false}}`, 400)
 
 	// Valid patch persists profile, theme, onboarding, automation, AI tone & signature.
 	updated := decodeAPI[userSettings](t, apiCall(t, f, "PATCH", "/api/settings", tok1, `{
@@ -100,6 +100,7 @@ func TestV050ExtendedSettingsPersistenceValidationAndEnforcement(t *testing.T) {
 		t.Fatalf("updated settings mismatch: %+v", updated)
 	}
 
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"language":"en"}`, 400)
 	// Stale expected_version returns 409 Conflict.
 	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":1,"language":"ru"}`, 409)
 
@@ -110,7 +111,7 @@ func TestV050ExtendedSettingsPersistenceValidationAndEnforcement(t *testing.T) {
 	migrationScalar(t, database, 0, `SELECT count(*) FROM durable_jobs WHERE owner_id=1 AND kind='sync'`)
 
 	// Re-enable auto_sync_enabled -> scheduleMail enqueues sync!
-	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"automation":{"auto_sync_enabled":true}}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":2,"automation":{"auto_sync_enabled":true}}`, 200)
 	if err := a.scheduleMail(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestV050QuietHoursAndUrgentOnlyEnforcedInOutbox(t *testing.T) {
 	f := scopedFixture{server: srv, a: tok1}
 
 	// Enable urgent_only=true for owner 1.
-	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"notifications":{"enabled":true,"urgent_only":true}}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":1,"notifications":{"enabled":true,"urgent_only":true}}`, 200)
 	// Insert low-urgency and high-urgency messages.
 	durableMessage(t, database, 1, 11, 601, "pending")
 	migrationExec(t, database, `UPDATE messages SET urgency='низкая' WHERE id=601`)
@@ -169,7 +170,7 @@ func TestV050QuietHoursAndUrgentOnlyEnforcedInOutbox(t *testing.T) {
 	}
 
 	// Disable notifications completely -> Important becomes false even for high urgency.
-	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"notifications":{"enabled":false}}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", tok1, `{"expected_version":2,"notifications":{"enabled":false}}`, 200)
 	evs2, _, _, err := a.outboxStore.read(context.Background(), 1, 0, 50)
 	if err != nil {
 		t.Fatal(err)
@@ -256,6 +257,8 @@ func TestV050InitialOwnerSetupGuard(t *testing.T) {
 	db = database
 	ownerLogin = "alice"
 	t.Setenv("LOCAL_OWNER_SETUP", "1")
+	t.Setenv("LOCAL_SETUP_HASH", hashToken("fixture-code"))
+	t.Setenv("LOCAL_SETUP_EXPIRES", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
 	t.Cleanup(func() { database.Close(); db = prevDB; ownerLogin = prevOwner })
 
 	srv := httptest.NewServer(newAPIHandler(nil, &App{RuntimeContext: context.Background()}))
@@ -276,6 +279,8 @@ func TestV050InitialOwnerSetupGuard(t *testing.T) {
 	t.Setenv("LOCAL_OWNER_SETUP", "0")
 	apiCall(t, f, "POST", "/api/setup/owner", "", "{}", 403)
 	t.Setenv("LOCAL_OWNER_SETUP", "1")
+	t.Setenv("LOCAL_SETUP_HASH", hashToken("fixture-code"))
+	t.Setenv("LOCAL_SETUP_EXPIRES", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
 	if !canSetup(context.Background()) {
 		t.Fatal("empty instance not eligible")
 	}
@@ -284,7 +289,11 @@ func TestV050InitialOwnerSetupGuard(t *testing.T) {
 		t.Fatalf("empty db reported initialized: %+v", st1)
 	}
 
-	created := decodeAPI[map[string]string](t, apiCall(t, f, "POST", "/api/setup/owner", "", `{"login":"alice","password":"super-secret-password"}`, 201))
+	apiCall(t, f, "POST", "/api/setup/owner", "", `{"login":"alice","password":"super-secret-password"}`, 403)
+	t.Setenv("LOCAL_SETUP_EXPIRES", fmt.Sprint(time.Now().Add(-time.Minute).Unix()))
+	apiCall(t, f, "POST", "/api/setup/owner", "", `{"login":"alice","password":"super-secret-password","setup_code":"fixture-code"}`, 403)
+	t.Setenv("LOCAL_SETUP_EXPIRES", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
+	created := decodeAPI[map[string]string](t, apiCall(t, f, "POST", "/api/setup/owner", "", `{"login":"alice","password":"super-secret-password","setup_code":"fixture-code"}`, 201))
 	if created["token"] == "" || created["login"] != "alice" {
 		t.Fatalf("unexpected setup owner response: %+v", created)
 	}
@@ -377,6 +386,7 @@ func TestV050AgentDraftForwardsReplyToneExtractMeetingsAndSignature(t *testing.T
 	f := scopedFixture{server: srv, a: tok1}
 
 	apiCall(t, f, "PATCH", "/api/settings", tok1, `{
+        "expected_version":1,
 		"language": "en",
 		"ai": {"reply_tone": "formal", "signature": "Best regards, Alice"},
 		"automation": {"extract_meetings": false}
@@ -434,6 +444,8 @@ func TestReviewSessionFenceAndRollback(t *testing.T) {
 func TestReviewSetupLegacyAndFailure(t *testing.T) {
 	database, _ := durableFixture(t)
 	t.Setenv("LOCAL_OWNER_SETUP", "1")
+	t.Setenv("LOCAL_SETUP_HASH", hashToken("fixture-code"))
+	t.Setenv("LOCAL_SETUP_EXPIRES", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
 	ownerLogin = "alice"
 	migrationExec(t, database, `DELETE FROM users`)
 	migrationExec(t, database, `INSERT INTO processed_uids(uid) VALUES (99)`)
@@ -446,4 +458,90 @@ func TestReviewSetupLegacyAndFailure(t *testing.T) {
 	if w.Code != 503 {
 		t.Fatal("DB failure masked as empty setup")
 	}
+}
+
+func TestV051StableSessionAndInstanceIdentity(t *testing.T) {
+	database, _ := durableFixture(t)
+	token, _, err := issueSession(database, 1, "device", 1, "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var device, instance string
+	if err = database.QueryRow("SELECT session_id,device_id FROM sessions WHERE token_hash=?", hashToken(token)).Scan(&id, &device); err != nil {
+		t.Fatal(err)
+	}
+	if id <= 0 || device != "0123456789abcdef0123456789abcdef" {
+		t.Fatal("invalid identifiers")
+	}
+	if err = database.QueryRow("SELECT instance_id FROM server_identity").Scan(&instance); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = database.Exec("VACUUM"); err != nil {
+		t.Fatal(err)
+	}
+	migrationScalar(t, database, id, "SELECT session_id FROM sessions WHERE token_hash=?", hashToken(token))
+	migrationScalar(t, database, instance, "SELECT instance_id FROM server_identity")
+}
+
+func TestV051DraftKeysThreeOwners(t *testing.T) {
+	database, q := durableFixture(t)
+	srv := httptest.NewServer(newAPIHandler(nil, durableApp(t, database, q)))
+	defer srv.Close()
+	f := scopedFixture{server: srv}
+	seen := map[string]bool{}
+	for owner := int64(1); owner <= 3; owner++ {
+		token, _, err := newSession(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := decodeAPI[map[string]any](t, apiCall(t, f, "GET", "/api/me?draft_key=1", token, "", 200))["draft_key"].(string)
+		if len(key) != 44 || seen[key] {
+			t.Fatal("missing or shared owner draft key")
+		}
+		seen[key] = true
+		other := decodeAPI[map[string]any](t, apiCall(t, f, "GET", "/api/me?draft_key=1&owner_id=99", token, "", 200))
+		if other["draft_key"] != key {
+			t.Fatal("owner scope changed")
+		}
+		ordinary := decodeAPI[map[string]any](t, apiCall(t, f, "GET", "/api/me", token, "", 200))
+		if _, ok := ordinary["draft_key"]; ok {
+			t.Fatal("ordinary profile includes draft key")
+		}
+	}
+	apiCall(t, f, "GET", "/api/me?draft_key=1", "", "", 401)
+}
+
+func TestV051MigrationV9RollbackAndResume(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database, err := sql.Open("sqlite", filepath.Join(dir, "v9.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err = migrateGateway(ctx, database, dir, gatewayMigrations[:9]); err != nil {
+		t.Fatal(err)
+	}
+	migrationExec(t, database, `INSERT INTO users(id,login,password_hash,created_at) VALUES(1,'legacy-owner','fixture',1)`)
+	migrationExec(t, database, `INSERT INTO sessions(rowid,token_hash,user_id,auth_version,created_at,expires_at,device_label) VALUES(12,'fixture-hash',1,1,100,9999999999,'legacy device')`)
+	migrationExec(t, database, `ALTER TABLE sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''`)
+	if err = migrateGateway(ctx, database, dir, gatewayMigrations); err == nil {
+		t.Fatal("expected migration failure")
+	}
+	migrationScalar(t, database, 9, "PRAGMA user_version")
+	migrationScalar(t, database, 0, "SELECT count(*) FROM sqlite_master WHERE name='server_identity'")
+	migrationScalar(t, database, 0, "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='session_id'")
+	migrationExec(t, database, `ALTER TABLE sessions DROP COLUMN device_id`)
+	for i := 0; i < 2; i++ {
+		if err = migrateGateway(ctx, database, dir, gatewayMigrations); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrationScalar(t, database, 10, "PRAGMA user_version")
+	migrationScalar(t, database, 12, "SELECT session_id FROM sessions WHERE token_hash='fixture-hash'")
+	migrationScalar(t, database, "legacy device", "SELECT device_label FROM sessions WHERE token_hash='fixture-hash'")
+	migrationScalar(t, database, 32, "SELECT length(device_id) FROM sessions")
+	migrationScalar(t, database, "ok", "PRAGMA integrity_check")
+	migrationScalar(t, database, 0, "SELECT count(*) FROM pragma_foreign_key_check")
 }

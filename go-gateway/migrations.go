@@ -30,6 +30,7 @@ var gatewayMigrations = []gatewayMigration{
 	{"scoped calendar links and session auth versions", migrateCalendarAndSessions},
 	{"durable jobs and transactional outbox", migrateDurableWork},
 	{"user experience settings and session device labels", migrateUserExperience},
+	{"stable instance and session identifiers", migrateSecurityReliability},
 }
 
 const gatewayApplicationID = 0x41495347 // AISG

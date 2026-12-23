@@ -193,8 +193,8 @@ func validateUserSettings(s *userSettings) error {
 }
 
 type settingsPatch struct {
-	ExpectedVersion     *int64  `json:"expected_version"`
-	OnboardingCompleted *bool   `json:"onboarding_completed"`
+	ExpectedVersion     *int64 `json:"expected_version"`
+	OnboardingCompleted *bool  `json:"onboarding_completed"`
 	Profile             *struct {
 		DisplayName *string `json:"display_name"`
 	} `json:"profile"`
@@ -455,6 +455,10 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request) {
 func handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var patch settingsPatch
 	if !decodeMailInput(w, r, &patch) {
+		return
+	}
+	if patch.ExpectedVersion == nil {
+		writeError(w, 400, "expected_version is required")
 		return
 	}
 	store := requestStore(r)

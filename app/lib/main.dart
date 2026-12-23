@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
-import 'draft_store.dart';
+import 'client_storage.dart';
 import 'models.dart';
 import 'screens/login_screen.dart';
 import 'screens/workspace_shell.dart';
@@ -11,7 +11,6 @@ import 'ui.dart';
 
 void main() => runApp(SecretaryApp(api: ApiClient()));
 
-const _tokenKey = 'session_token';
 const _serverKey = 'server_url';
 
 /// Корень приложения: управляет сессией, живой темой/локалью из серверных настроек,
@@ -50,8 +49,20 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final server = prefs.getString(_serverKey);
     if (server != null && server.isNotEmpty) widget.api.baseUrl = server;
 
-    if (kIsWeb) await prefs.remove(_tokenKey);
-    final saved = kIsWeb ? widget.api.token : prefs.getString(_tokenKey);
+    String? stored;
+    try {
+      stored = await ClientStorage.readSession(server: widget.api.baseUrl);
+      await ClientStorage.migrateDrafts();
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _restoring = false;
+          _connectionError = 'Protected storage unavailable. Retry / Защищённое хранилище недоступно.';
+        });
+      }
+      return;
+    }
+    final saved = kIsWeb ? widget.api.token : stored;
     String? login;
     String? connectionError;
     var loadedSettings = UserSettings();
@@ -63,7 +74,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
       } on ApiException catch (e) {
         if (e.isUnauthorized) {
           login = null;
-          await prefs.remove(_tokenKey);
+          await ClientStorage.writeSession(null);
           widget.api.token = null;
         } else {
           connectionError = e.message;
@@ -85,10 +96,11 @@ class _SecretaryAppState extends State<SecretaryApp> {
     final prefs = await SharedPreferences.getInstance();
     final token = widget.api.token;
     if (token == null) return;
-    await prefs.remove(_tokenKey);
+    await ClientStorage.writeSession(null);
     await prefs.setString(_serverKey, widget.api.baseUrl);
-    if (!kIsWeb) await prefs.setString(_tokenKey, token);
+    await ClientStorage.writeSession(token, server: widget.api.baseUrl);
     try {
+      await widget.api.me();
       final loadedSettings = await widget.api.settings();
       if (!mounted || widget.api.token != token) return;
       setState(() {
@@ -104,9 +116,8 @@ class _SecretaryAppState extends State<SecretaryApp> {
   }
 
   Future<void> _onTokenUpdated(String newToken) async {
-    final prefs = await SharedPreferences.getInstance();
     if (!kIsWeb && widget.api.token == newToken) {
-      await prefs.setString(_tokenKey, newToken);
+      await ClientStorage.writeSession(newToken, server: widget.api.baseUrl);
     }
   }
 
@@ -133,18 +144,25 @@ class _SecretaryAppState extends State<SecretaryApp> {
   }
 
   Future<void> _forgetSession() async {
-    final prevLogin = _login;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_tokenKey);
-    if (prevLogin != null) {
-      await DraftStore.clearForUser(widget.api.baseUrl, prevLogin);
-    }
+    widget.api.token = null;
+    widget.api.instanceScope = null;
+    ClientStorage.lockWebDrafts();
+    _navigator.currentState?.popUntil((route) => route.isFirst);
     if (mounted) {
       setState(() {
         _login = null;
         _settings = UserSettings();
         _connectionError = null;
       });
+    }
+    try {
+      await ClientStorage.writeSession(null);
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _connectionError = 'Could not clear protected session / Не удалось очистить защищённую сессию',
+        );
+      }
     }
   }
 

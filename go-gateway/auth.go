@@ -300,17 +300,21 @@ type sessionWriter interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
-func issueSession(writer sessionWriter, userID int64, deviceLabel string, version int64) (token string, expires time.Time, err error) {
+func issueSession(writer sessionWriter, userID int64, deviceLabel string, version int64, deviceIDs ...string) (token string, expires time.Time, err error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, err
 	}
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	expires = time.Now().Add(sessionTTL)
+	deviceID := ""
+	if len(deviceIDs) > 0 && regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(deviceIDs[0]) {
+		deviceID = deviceIDs[0]
+	}
 
-	res, err := writer.Exec(`INSERT INTO sessions (rowid,token_hash, user_id, auth_version, device_label, created_at, expires_at)
-		SELECT 1+(random() & 4503599627370495), ?, id, auth_version, ?, ?, ? FROM users WHERE id = ? AND (?=0 OR auth_version=?)`,
-		hashToken(token), deviceLabel, time.Now().Unix(), expires.Unix(), userID, version, version)
+	res, err := writer.Exec(`INSERT INTO sessions (session_id,device_id,token_hash, user_id, auth_version, device_label, created_at, expires_at)
+		SELECT 1+(random() & 4503599627370495), coalesce(nullif(?,''),lower(hex(randomblob(16)))), ?, id, auth_version, ?, ?, ? FROM users WHERE id = ? AND (?=0 OR auth_version=?)`,
+		deviceID, hashToken(token), deviceLabel, time.Now().Unix(), expires.Unix(), userID, version, version)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -495,6 +499,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 		Login       string `json:"login"`
 		Password    string `json:"password"`
 		DeviceLabel string `json:"device_label"`
+		DeviceID    string `json:"device_id"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "тело должно быть JSON: {\"login\":\"...\",\"password\":\"...\"}")
@@ -520,7 +525,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 
 	a.perLogin.reset(loginKey)
 	device := sanitizeDeviceLabel(req.DeviceLabel, r.Header.Get("User-Agent"))
-	token, expires, err := issueSession(db, u.ID, device, u.authVersion)
+	token, expires, err := issueSession(db, u.ID, device, u.authVersion, req.DeviceID)
 	if err != nil {
 		log.Printf("⚠️ Создание сессии: %v", err)
 		writeError(w, http.StatusInternalServerError, "ошибка базы")
@@ -557,5 +562,24 @@ func (a *authHandlers) logoutAll(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/me — кто я
 func handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, currentUser(r))
+	var instance string
+	if err := db.QueryRowContext(r.Context(), `SELECT instance_id FROM server_identity WHERE id=1`).Scan(&instance); err != nil {
+		writeActionError(w, err)
+		return
+	}
+	response := map[string]any{"login": currentUser(r).Login, "owner_id": currentUser(r).ID, "instance_id": instance}
+	if r.URL.Query().Get("draft_key") == "1" {
+		owner := currentUser(r).ID
+		if _, err := db.ExecContext(r.Context(), `INSERT INTO owner_client_keys(owner_id,draft_key) VALUES(?,randomblob(32)) ON CONFLICT(owner_id) DO NOTHING`, owner); err != nil {
+			writeActionError(w, err)
+			return
+		}
+		var key []byte
+		if err := db.QueryRowContext(r.Context(), `SELECT draft_key FROM owner_client_keys WHERE owner_id=?`, owner).Scan(&key); err != nil {
+			writeActionError(w, err)
+			return
+		}
+		response["draft_key"] = base64.StdEncoding.EncodeToString(key)
+	}
+	writeJSON(w, http.StatusOK, response)
 }

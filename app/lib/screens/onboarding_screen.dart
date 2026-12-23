@@ -183,6 +183,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       return true;
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+      if (e.statusCode == 409) {
+        try {
+          final fresh = await widget.api.settings();
+          if (mounted) {
+            _settings = fresh;
+            widget.onSettingsUpdated(fresh);
+          }
+        } on ApiException {
+          // Keep the form and allow retry once Core is reachable.
+        }
+      }
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);

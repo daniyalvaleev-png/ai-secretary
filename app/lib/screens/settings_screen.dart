@@ -180,6 +180,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (okMessage != null) _toast(okMessage);
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
+      if (e.statusCode == 409) await _loadAux();
       _toast(e.message);
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -948,7 +949,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ],
                         ),
                         subtitle: Text(
-                          '${_s.t("Создана", "Created")}: ${fullDate(sess.createdAt)}',
+                          '${_s.t("Создана", "Created")}: ${fullDate(sess.createdAt)}\n${_s.t("Истекает", "Expires")}: ${fullDate(sess.expiresAt)}',
                         ),
                         trailing: TextButton(
                           onPressed: () => _revokeSession(sess),

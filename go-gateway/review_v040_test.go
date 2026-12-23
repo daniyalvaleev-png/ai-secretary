@@ -217,7 +217,7 @@ func TestReviewV040CalendarDedupePoisoningAndGhostResurrection(t *testing.T) {
 	// 4. Explicit Idempotency-Key survives user language setting change.
 	idemBody := `{"title":"Idem Meeting","start":"2030-03-12 10:00","end":"2030-03-12 11:00","timezone":"UTC","idempotency_key":"review-idem-1"}`
 	idem1 := decodeAPI[createdEvent](t, apiCall(t, f, "POST", "/api/calendar/events", token, idemBody, 201))
-	apiCall(t, f, "PATCH", "/api/settings", token, `{"language":"en"}`, 200)
+	apiCall(t, f, "PATCH", "/api/settings", token, `{"expected_version":1,"language":"en"}`, 200)
 	idem2 := decodeAPI[createdEvent](t, apiCall(t, f, "POST", "/api/calendar/events", token, idemBody, 201))
 	if idem1.Event.ID != idem2.Event.ID {
 		t.Fatalf("explicit idempotency created duplicate: %s vs %s", idem1.Event.ID, idem2.Event.ID)
@@ -732,4 +732,3 @@ func TestReviewV040CoreRestartMidParallelJobsAcrossThreeOwners(t *testing.T) {
 	migrationScalar(t, database, "done", `SELECT analysis_status FROM messages WHERE owner_id=2 AND id=201`)
 	migrationScalar(t, database, "send_unknown", `SELECT status FROM messages WHERE owner_id=3 AND id=301`)
 }
-
