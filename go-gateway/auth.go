@@ -420,6 +420,7 @@ func requireSession(next http.HandlerFunc) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		u, ok := userBySession(bearerToken(r))
 		if !ok || (ownerLogin != "" && u.Login != ownerLogin) {
+			drainBody(r)
 			writeError(w, http.StatusUnauthorized, "нужно войти: POST /api/login")
 			return
 		}
@@ -550,6 +551,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/logout — закрывает текущую сессию
 func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
+	drainBody(r)
 	if err := deleteSession(bearerToken(r)); err != nil {
 		log.Print("session revocation failed")
 		writeError(w, http.StatusInternalServerError, "не удалось завершить сессию")
@@ -561,6 +563,7 @@ func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/logout-all — отзывает все сессии текущего владельца транзакционно через auth_version
 func (a *authHandlers) logoutAll(w http.ResponseWriter, r *http.Request) {
+	drainBody(r)
 	if err := revokeAllUserSessions(currentUser(r).ID); err != nil {
 		log.Print("global session revocation failed")
 		writeError(w, http.StatusInternalServerError, "не удалось завершить все сессии")

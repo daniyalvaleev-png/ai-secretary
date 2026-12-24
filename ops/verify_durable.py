@@ -242,7 +242,7 @@ def verify(full=False):
         check("native + Edge + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/smoke.py"), "--browser", "--evidence", str(ROOT / ".local/evidence-v040")]))
         check("Compose + local Ollama", lambda: run([sys.executable, str(ROOT / "ops/compose_smoke.py"), "--prefix", "aisec-v040", "--with-ollama"]))
         check("Compose security boundaries + Linux Agent", verify_docker_network_isolation)
-        check("native TLS",lambda:run([str(venv_python()),str(ROOT/"ops/smoke_tls.py")]))
+        check("native TLS + Edge HTTPS",lambda:run([str(venv_python()),str(ROOT/"ops/smoke_tls.py"),"--browser"]))
         check("Compose TLS",lambda:run([str(venv_python()),str(ROOT/"ops/smoke_tls.py"),"--compose"]))
         check("Go race detector", verify_race)
     if failures:

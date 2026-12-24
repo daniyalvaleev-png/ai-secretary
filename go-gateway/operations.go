@@ -187,11 +187,13 @@ func operationalHandler(app *App, state *integrationState, cfg Config) http.Hand
 		if publicOrigin() != "" && !secureRequest(r) {
 			remote, _, _ := net.SplitHostPort(r.RemoteAddr)
 			if !net.ParseIP(remote).IsLoopback() || (r.URL.Path != "/readyz" && r.URL.Path != "/livez") {
+				drainBody(r)
 				http.Error(w, "HTTPS required", 403)
 				return
 			}
 		}
 		if secureRequest(r) && publicOrigin() != "" && publicOrigin() != "https://"+r.Host {
+			drainBody(r)
 			http.Error(w, "invalid host", 403)
 			return
 		}
@@ -200,6 +202,7 @@ func operationalHandler(app *App, state *integrationState, cfg Config) http.Hand
 			host = r.Host
 		}
 		if host != "localhost" && host != "127.0.0.1" && host != "[::1]" && host != "::1" && !(secureRequest(r) && publicOrigin() == "https://"+r.Host) {
+			drainBody(r)
 			http.Error(w, "local host required", http.StatusForbidden)
 			return
 		}

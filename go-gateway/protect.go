@@ -71,6 +71,7 @@ func (l *rateLimiter) allow(key string) (bool, time.Duration) {
 func (l *rateLimiter) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ok, wait := l.allow(clientIP(r)); !ok {
+			drainBody(r)
 			secs := int(wait.Seconds()) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			writeError(w, http.StatusTooManyRequests, fmt.Sprintf("слишком много запросов — подожди %d с", secs))

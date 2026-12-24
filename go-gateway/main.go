@@ -139,6 +139,11 @@ func run() error {
 	if err := restrictRuntimeData(dbFile); err != nil {
 		return err
 	}
+	dbLock, err := acquireDBProcessLock(dbFile)
+	if err != nil {
+		return err
+	}
+	defer dbLock.Release()
 	if err := initDB(); err != nil {
 		return err
 	}

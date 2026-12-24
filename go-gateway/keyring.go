@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -28,14 +31,25 @@ func loadKeyring(path string) (*secretBox, error) {
 		return nil, errors.New("cannot read keyring")
 	}
 	var config keyringFile
-	if json.Unmarshal(raw, &config) != nil || config.Active < 1 || config.Keys[config.Active] == "" {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&config); err != nil || config.Active < 1 || config.Keys[config.Active] == "" {
+		return nil, errors.New("invalid keyring configuration")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New("invalid keyring configuration")
 	}
 	ring := &secretBox{keyVersion: config.Active, versions: map[int]cipher.AEAD{}}
+	seenKeys := map[string]bool{}
 	for version, key := range config.Keys {
 		if version < 1 || version > config.Active {
 			return nil, errors.New("invalid key version")
 		}
+		normalized := strings.ToLower(strings.TrimSpace(key))
+		if seenKeys[normalized] {
+			return nil, errors.New("duplicate key material across keyring versions")
+		}
+		seenKeys[normalized] = true
 		box, err := newSecretBoxFromHex(key)
 		if err != nil || box == nil {
 			return nil, errors.New("invalid keyring entry")
@@ -120,6 +134,11 @@ func rotateCredentials(args []string) error {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(args[0])), "supervisor.pid")); err == nil {
 		return errors.New("stop managed instance before rotating credentials")
 	}
+	lock, err := acquireDBProcessLock(args[0])
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	ring, err := newSecretBoxFromEnv()
@@ -131,6 +150,9 @@ func rotateCredentials(args []string) error {
 		return err
 	}
 	defer database.Close()
+	if _, err = database.ExecContext(ctx, `PRAGMA locking_mode = EXCLUSIVE`); err != nil {
+		return err
+	}
 	if err = checkOrRotateSecrets(ctx, database, ring, true); err != nil {
 		return err
 	}

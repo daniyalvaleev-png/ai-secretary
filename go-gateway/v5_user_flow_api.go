@@ -113,6 +113,9 @@ func handleRevokeSessionByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	activeSessions.revokeSession(tokenHash)
+	if tokenHash == hashToken(bearerToken(r)) {
+		clearSessionCookie(w, r)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -217,10 +220,14 @@ func validSetupCode(code string) bool {
 
 func (a *authHandlers) setupOwner(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	host, _, _ := net.SplitHostPort(r.Host)
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
 	origin := r.Header.Get("Origin")
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if !setupEnabled() || !net.ParseIP(clientIP(r)).IsLoopback() || !(net.ParseIP(host).IsLoopback() || host == "localhost") || (origin != "" && origin != "http://"+r.Host && !(secureRequest(r) && origin == publicOrigin())) || media != "application/json" {
+		drainBody(r)
 		writeError(w, 403, "local setup only")
 		return
 	}

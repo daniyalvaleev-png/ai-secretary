@@ -273,7 +273,7 @@ def reachable(args, route):
     try:
         conf=settings(args.config)
         context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
-        context.maximum_version=ssl.TLSVersion.TLSv1_2
+        context.minimum_version=ssl.TLSVersion.TLSv1_2
         with urllib.request.urlopen(url(args, route), timeout=2,context=context) as response:
             return response.status == 200
     except (OSError, urllib.error.URLError):
@@ -390,7 +390,7 @@ def main():
     elif action == "status":
         conf=settings(args.config)
         context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
-        context.maximum_version=ssl.TLSVersion.TLSv1_2
+        context.minimum_version=ssl.TLSVersion.TLSv1_2
         with urllib.request.urlopen(url(args, "/api/status"), timeout=5,context=context) as response:
             print(response.read().decode())
     elif action == "logs":
